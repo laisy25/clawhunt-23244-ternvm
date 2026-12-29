@@ -1,0 +1,91 @@
+# Sieve of Eratosthenes with an array.
+.func main 0 6
+  NEW_ARRAY
+  STORE 0
+  CONST_INT 0
+  STORE 1
+init:
+  LOAD 1
+  CONST_INT 120000
+  LT
+  JZ sieve_start
+  LOAD 0
+  CONST_INT 0
+  APPEND
+  POP
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP init
+sieve_start:
+  CONST_INT 2
+  STORE 1
+outer:
+  LOAD 1
+  CONST_INT 120000
+  LT
+  JZ count_start
+  LOAD 0
+  LOAD 1
+  GET_INDEX
+  CONST_INT 0
+  EQ
+  JZ next_i
+  LOAD 1
+  LOAD 1
+  MUL
+  STORE 2
+inner:
+  LOAD 2
+  CONST_INT 120000
+  LT
+  JZ next_i
+  LOAD 0
+  LOAD 2
+  CONST_INT 1
+  SET_INDEX
+  POP
+  LOAD 2
+  LOAD 1
+  ADD
+  STORE 2
+  JMP inner
+next_i:
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP outer
+count_start:
+  CONST_INT 0
+  STORE 3
+  CONST_INT 2
+  STORE 1
+count:
+  LOAD 1
+  CONST_INT 120000
+  LT
+  JZ done
+  LOAD 0
+  LOAD 1
+  GET_INDEX
+  CONST_INT 0
+  EQ
+  JZ count_next
+  LOAD 3
+  CONST_INT 1
+  ADD
+  STORE 3
+count_next:
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP count
+done:
+  LOAD 3
+  PRINT
+  CONST_NIL
+  RET
+.end

@@ -1,0 +1,45 @@
+schema_version = "1.4"
+
+artifacts = [
+    { source = "/app", exclude = ["build", "**/build"] },
+]
+
+[metadata]
+name = "ternvm-stack-vm-performance"
+description = "Optimize a small stack bytecode virtual machine while preserving every observable semantic."
+authors = ["ClawHunt"]
+tags = [
+    "virtual-machine",
+    "runtime",
+    "interpreter",
+    "performance-optimization",
+    "c",
+    "bytecode",
+    "garbage-collection",
+]
+difficulty = "expert"
+
+[verifier]
+timeout_sec = 1200.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 14400.0
+
+[environment]
+# The local Docker provider cannot enforce no-network itself.  The task's
+# environment/docker-compose.yaml sets services.main.network_mode: none, so the
+# agent container has no network.  The image build needs no network either:
+# gcc:13-bookworm already contains gcc, make, and python3.
+network_mode = "public"
+build_timeout_sec = 600.0
+os = "linux"
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

@@ -1,0 +1,28 @@
+# Recursive Fibonacci.
+.func fib 1 1
+  LOAD 0
+  CONST_INT 2
+  LT
+  JZ recurse
+  LOAD 0
+  RET
+recurse:
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CALL fib 1
+  LOAD 0
+  CONST_INT 2
+  SUB
+  CALL fib 1
+  ADD
+  RET
+.end
+
+.func main 0 0
+  CONST_INT 32
+  CALL fib 1
+  PRINT
+  CONST_NIL
+  RET
+.end

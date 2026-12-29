@@ -1,0 +1,26 @@
+# Global variable loop.
+.func main 0 1
+  CONST_INT 0
+  SET_GLOBAL g
+  CONST_INT 0
+  STORE 0
+loop:
+  LOAD 0
+  CONST_INT 600000
+  LT
+  JZ done
+  GET_GLOBAL g
+  LOAD 0
+  ADD
+  SET_GLOBAL g
+  LOAD 0
+  CONST_INT 1
+  ADD
+  STORE 0
+  JMP loop
+done:
+  GET_GLOBAL g
+  PRINT
+  CONST_NIL
+  RET
+.end

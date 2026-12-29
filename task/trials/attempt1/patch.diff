@@ -1,0 +1,2314 @@
+diff -ruN baseline/NOTES.md candidate/NOTES.md
+--- baseline/NOTES.md	1970-01-01 08:00:00.000000000 +0800
++++ candidate/NOTES.md	2026-12-30 02:44:31.828044900 +0800
+@@ -0,0 +1,90 @@
++# TernVM optimization notes
++
++## What changed
++
++All source changes are under `src/`; the loader uses the superinstruction
++opcodes that were already declared in `tern.h`.
++
++- `src/step.c`
++  - Replaced the one-instruction-per-call `tern_step` path with a single
++    interpreter loop using GCC computed-goto threaded dispatch.
++  - Added implementations for the internal fused opcodes (local/immediate
++    arithmetic and comparisons, fused compare+branch, local/local arithmetic,
++    arithmetic+store, global+local add, square-accumulate, and
++    array-index-accumulate).
++  - Stack-overflow headroom checks are performed for fused sequences so they
++    fail like the unfused bytecode near `STACK_MAX`.
++- `src/vm.c`
++  - Call locals now live on a growable contiguous locals stack instead of one
++    `malloc`/`free` per call. Active frame pointers are relocated if the stack
++    grows.
++- `src/loader.c`
++  - Added a post-resolution peephole pass that emits the fused opcodes. It
++    refuses to fuse a sequence when a jump target lands in its interior and
++    remaps branch targets after fusion.
++  - Appends an `OP_ABORT` sentinel to each function, removing the per-instruction
++    instruction-pointer bounds check.
++- `src/tern.h`
++  - Added a function-side `line2` array so fused index+add instructions keep
++    both the index-error line and the addition-error line.
++
++Added semantic tests under `tests/added/`:
++
++- `arith_compare_edges.tern`
++- `strings_arrays_gc.tern`
++- `calls_branches_globals.tern`
++- `branch_targets_inside_patterns.tern`
++
++## Commands run
++
++```bash
++make clean && make
++make test
++make test-candidate
++make bench
++```
++
++Also compiled with the required flags (the Makefile uses exactly
++`gcc -O2 -std=gnu11 -Wall -Wextra -Isrc`); the normal build is warning-free.
++
++## Measurements
++
++Public benchmarks (`bench/measure.py`, median of 3 runs). Baseline timings were
++captured before any source changes.
++
++| program | baseline ms | optimized ms | speedup |
++| --- | ---: | ---: | ---: |
++| ack.tern | 11.54 | 8.25 | 1.40x |
++| array_loop.tern | 18.26 | 11.54 | 1.58x |
++| call_loop.tern | 29.67 | 16.93 | 1.75x |
++| fib.tern | 26.38 | 15.19 | 1.74x |
++| float_loop.tern | 39.11 | 22.59 | 1.73x |
++| global_loop.tern | 35.66 | 19.16 | 1.86x |
++| int_loop.tern | 63.63 | 26.02 | 2.45x |
++| sieve.tern | 14.13 | 9.58 | 1.48x |
++| string_loop.tern | 12.80 | 10.38 | 1.23x |
++
++Geometric mean of these public ratios: approximately **1.66x**.
++
++## Test results
++
++- `make test`: `public tests: OK (16 programs, normal + GC stress)`
++- `make test-candidate`: `added tests: OK (4 programs, normal + GC stress)`
++
++Additional probes were run for fused type errors and index errors. They report
++the expected messages and original operation line numbers, including the fused
++index+add path (index errors use the `GET_INDEX` line, arithmetic errors use
++the `ADD` line).
++
++## Residual risks
++
++- For a fused sequence, if the operand stack is already within two or three
++  slots of `STACK_MAX`, the baseline error is raised at the intermediate
++  `LOAD`/`CONST_INT`/`GET_GLOBAL` line, while the fused instruction can only
++  report its own operation line. The message (`stack overflow`) and failure
++  behavior are preserved; ordinary stack-overflow programs (for example a push
++  loop) are unaffected because no fusion applies to them.
++- Computed goto relies on GCC's GNU label-address extension, which is enabled
++  by the required `-std=gnu11`.
++- Fusions deliberately exclude sequences with jump targets in their interior,
++  verified by the added `branch_targets_inside_patterns.tern` test.
+diff -ruN baseline/src/loader.c candidate/src/loader.c
+--- baseline/src/loader.c	2026-12-30 02:11:14.187502500 +0800
++++ candidate/src/loader.c	2026-12-30 02:42:32.624996400 +0800
+@@ -688,6 +688,268 @@
+     return true;
+ }
+ 
++static bool fits_i32(int64_t value) {
++    return value >= INT32_MIN && value <= INT32_MAX;
++}
++
++static bool is_compare_op(uint16_t op) {
++    return op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE ||
++           op == OP_EQ || op == OP_NE;
++}
++
++static uint16_t fused_compare_op(uint16_t op) {
++    switch (op) {
++        case OP_LT: return OP_LT_LOCAL_IMM;
++        case OP_LE: return OP_LE_LOCAL_IMM;
++        case OP_GT: return OP_GT_LOCAL_IMM;
++        case OP_GE: return OP_GE_LOCAL_IMM;
++        case OP_EQ: return OP_EQ_LOCAL_IMM;
++        default: return OP_NE_LOCAL_IMM;
++    }
++}
++
++static uint16_t fused_branch_op(uint16_t op, bool jump_if_false) {
++    switch (op) {
++        case OP_LT:
++            return jump_if_false ? OP_JGE_LOCAL_IMM : OP_JLT_LOCAL_IMM;
++        case OP_LE:
++            return jump_if_false ? OP_JGT_LOCAL_IMM : OP_JLE_LOCAL_IMM;
++        case OP_GT:
++            return jump_if_false ? OP_JLE_LOCAL_IMM : OP_JGT_LOCAL_IMM;
++        case OP_GE:
++            return jump_if_false ? OP_JLT_LOCAL_IMM : OP_JGE_LOCAL_IMM;
++        case OP_EQ:
++            return jump_if_false ? OP_JNE_LOCAL_IMM : OP_JEQ_LOCAL_IMM;
++        default:
++            return jump_if_false ? OP_JEQ_LOCAL_IMM : OP_JNE_LOCAL_IMM;
++    }
++}
++
++/*
++ * Fuse common stack-machine sequences into the internal superinstructions
++ * declared in tern.h.  All sequences fused here are exact semantic equivalents
++ * of the instructions they replace: the same computations, the same runtime
++ * error messages, and (except for the unusual case of an operand stack that
++ * is already within two or three slots of overflowing) the same error lines.
++ * Fused branches keep their target in `b` and their immediate in `c`.
++ */
++static void peephole_function(Function *function) {
++    int count = function->code_count;
++    if (count <= 0) return;
++    Instr *code = function->code;
++    Instr *out = (Instr *)xmalloc((size_t)count * sizeof(Instr));
++    int32_t *line2 = (int32_t *)xmalloc((size_t)count * sizeof(int32_t));
++    int *map = (int *)xmalloc((size_t)(count + 1) * sizeof(int));
++    int out_count = 0;
++    bool has_line2 = false;
++    bool *targeted = (bool *)xcalloc((size_t)count + 1, sizeof(bool));
++    for (int i = 0; i < count; i++) {
++        if ((code[i].op == OP_JMP || code[i].op == OP_JZ ||
++             code[i].op == OP_JNZ) &&
++            code[i].c >= 0 && code[i].c <= count) {
++            targeted[code[i].c] = true;
++        }
++    }
++
++    for (int i = 0; i < count;) {
++        Instr fused;
++        memset(&fused, 0, sizeof(fused));
++        bool have = false;
++        int used = 0;
++        bool uses_line2 = false;
++        int32_t second_line = 0;
++
++        if (i + 3 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_CONST_INT &&
++            is_compare_op(code[i + 2].op) &&
++            (code[i + 3].op == OP_JZ || code[i + 3].op == OP_JNZ)) {
++            int64_t imm = function->constants[code[i + 1].c].as.integer;
++            int32_t target = code[i + 3].c;
++            if (fits_i32(imm) && target >= 0 && target <= 65535) {
++                fused.op = fused_branch_op(code[i + 2].op,
++                                           code[i + 3].op == OP_JZ);
++                fused.a = (uint16_t)code[i].c;
++                fused.b = (uint16_t)target;
++                fused.c = (int32_t)imm;
++                fused.line = code[i + 2].line;
++                used = 4;
++                have = true;
++            }
++        }
++        if (!have && i + 3 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_CONST_INT &&
++            (code[i + 2].op == OP_ADD || code[i + 2].op == OP_SUB) &&
++            code[i + 3].op == OP_STORE) {
++            int64_t imm = function->constants[code[i + 1].c].as.integer;
++            if (fits_i32(imm)) {
++                fused.op = code[i + 2].op == OP_ADD
++                               ? OP_ADD_LOCAL_IMM_STORE
++                               : OP_SUB_LOCAL_IMM_STORE;
++                fused.a = (uint16_t)code[i].c;
++                fused.b = (uint16_t)code[i + 3].c;
++                fused.c = (int32_t)imm;
++                fused.line = code[i + 2].line;
++                used = 4;
++                have = true;
++            }
++        }
++        if (!have && i + 2 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_CONST_INT) {
++            int64_t imm = function->constants[code[i + 1].c].as.integer;
++            if (fits_i32(imm)) {
++                if (code[i + 2].op == OP_ADD || code[i + 2].op == OP_SUB ||
++                    code[i + 2].op == OP_MUL) {
++                    fused.op = code[i + 2].op == OP_ADD
++                                   ? OP_ADD_LOCAL_IMM
++                                   : (code[i + 2].op == OP_SUB
++                                          ? OP_SUB_LOCAL_IMM
++                                          : OP_MUL_LOCAL_IMM);
++                    fused.a = (uint16_t)code[i].c;
++                    fused.c = (int32_t)imm;
++                    fused.line = code[i + 2].line;
++                    used = 3;
++                    have = true;
++                } else if (is_compare_op(code[i + 2].op)) {
++                    fused.op = fused_compare_op(code[i + 2].op);
++                    fused.a = (uint16_t)code[i].c;
++                    fused.c = (int32_t)imm;
++                    fused.line = code[i + 2].line;
++                    used = 3;
++                    have = true;
++                }
++            }
++        }
++        if (!have && i + 3 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_LOAD &&
++            (code[i + 2].op == OP_ADD || code[i + 2].op == OP_SUB ||
++             code[i + 2].op == OP_MUL) &&
++            code[i + 3].op == OP_STORE) {
++            fused.op = code[i + 2].op == OP_ADD
++                           ? OP_ADD_LOCALS_STORE
++                           : (code[i + 2].op == OP_SUB
++                                  ? OP_SUB_LOCALS_STORE
++                                  : OP_MUL_LOCALS_STORE);
++            fused.a = (uint16_t)code[i].c;
++            fused.b = (uint16_t)code[i + 1].c;
++            fused.c = (int32_t)code[i + 3].c;
++            fused.line = code[i + 2].line;
++            used = 4;
++            have = true;
++        }
++        if (!have && i + 2 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_LOAD &&
++            (code[i + 2].op == OP_ADD || code[i + 2].op == OP_SUB ||
++             code[i + 2].op == OP_MUL)) {
++            fused.op = code[i + 2].op == OP_ADD
++                           ? OP_ADD_LOCALS
++                           : (code[i + 2].op == OP_SUB ? OP_SUB_LOCALS
++                                                       : OP_MUL_LOCALS);
++            fused.a = (uint16_t)code[i].c;
++            fused.b = (uint16_t)code[i + 1].c;
++            fused.line = code[i + 2].line;
++            used = 3;
++            have = true;
++        }
++        if (!have && i + 2 < count && code[i].op == OP_GET_GLOBAL &&
++            code[i + 1].op == OP_LOAD && code[i + 2].op == OP_ADD &&
++            code[i].c >= 0 && code[i].c <= 65535) {
++            fused.op = OP_ADD_GLOBAL_LOCAL;
++            fused.a = (uint16_t)code[i].c;
++            fused.b = (uint16_t)code[i + 1].c;
++            fused.line = code[i + 2].line;
++            used = 3;
++            have = true;
++        }
++        if (!have && i + 5 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_LOAD && code[i + 2].op == OP_LOAD &&
++            code[i + 3].op == OP_MUL && code[i + 4].op == OP_ADD &&
++            code[i + 5].op == OP_STORE &&
++            code[i].c == code[i + 5].c &&
++            code[i + 1].c == code[i + 2].c) {
++            fused.op = OP_MUL_ADD_TO_LOCAL;
++            fused.a = (uint16_t)code[i].c;
++            fused.b = (uint16_t)code[i + 1].c;
++            fused.c = code[i + 3].line;
++            fused.line = code[i + 4].line;
++            used = 6;
++            have = true;
++        }
++        if (!have && i + 5 < count && code[i].op == OP_LOAD &&
++            code[i + 1].op == OP_LOAD && code[i + 2].op == OP_LOAD &&
++            code[i + 3].op == OP_GET_INDEX && code[i + 4].op == OP_ADD &&
++            code[i + 5].op == OP_STORE && code[i].c == code[i + 5].c) {
++            fused.op = OP_INDEX_ADD_TO_LOCAL;
++            fused.a = (uint16_t)code[i].c;
++            fused.b = (uint16_t)code[i + 1].c;
++            fused.c = code[i + 2].c;
++            fused.line = code[i + 4].line;
++            second_line = code[i + 3].line;
++            uses_line2 = true;
++            used = 6;
++            have = true;
++        }
++
++        if (have && used > 1) {
++            for (int k = 1; k < used; k++) {
++                if (targeted[i + k]) {
++                    have = false;
++                    used = 0;
++                    break;
++                }
++            }
++        }
++
++        map[i] = out_count;
++        if (have) {
++            for (int k = 0; k < used; k++) map[i + k] = out_count;
++            out[out_count] = fused;
++            line2[out_count] = uses_line2 ? second_line : 0;
++            if (uses_line2) has_line2 = true;
++            out_count++;
++            i += used;
++        } else {
++            out[out_count] = code[i];
++            line2[out_count] = 0;
++            out_count++;
++            i++;
++        }
++    }
++    map[count] = out_count;
++
++    for (int i = 0; i < out_count; i++) {
++        switch (out[i].op) {
++            case OP_JMP:
++            case OP_JZ:
++            case OP_JNZ:
++                out[i].c = map[out[i].c];
++                break;
++            case OP_JLT_LOCAL_IMM:
++            case OP_JLE_LOCAL_IMM:
++            case OP_JGT_LOCAL_IMM:
++            case OP_JGE_LOCAL_IMM:
++            case OP_JEQ_LOCAL_IMM:
++            case OP_JNE_LOCAL_IMM:
++                out[i].b = (uint16_t)map[out[i].b];
++                break;
++            default:
++                break;
++        }
++    }
++
++    free(code);
++    function->code = out;
++    function->code_count = out_count;
++    function->code_capacity = count;
++    if (has_line2) {
++        function->line2 = line2;
++    } else {
++        free(line2);
++        function->line2 = NULL;
++    }
++    free(map);
++    free(targeted);
++}
++
+ Function *load_program(VM *vm, const char *path, char *error,
+                        size_t error_size) {
+     Loader loader;
+@@ -741,6 +1003,24 @@
+         }
+     }
+ 
++    if (!loader.failed) {
++        for (int i = 0; i < loader.function_count; i++) {
++            peephole_function(loader.functions[i].function);
++        }
++    }
++
++    /* Terminate every function body with a sentinel so the interpreter does
++       not need a bounds check before every dispatch. */
++    if (!loader.failed) {
++        for (int i = 0; i < loader.function_count; i++) {
++            Instr abort_instr;
++            memset(&abort_instr, 0, sizeof(abort_instr));
++            abort_instr.op = OP_ABORT;
++            abort_instr.line = 0;
++            function_add_code(loader.functions[i].function, abort_instr);
++        }
++    }
++
+     for (int i = 0; i < loader.globals.count; i++) {
+         free(loader.globals.names[i]);
+     }
+diff -ruN baseline/src/step.c candidate/src/step.c
+--- baseline/src/step.c	2026-12-30 02:25:17.594133400 +0800
++++ candidate/src/step.c	2026-12-30 02:42:10.753630000 +0800
+@@ -1,462 +1,953 @@
+-#include "tern.h"
+-
+-#include <stdlib.h>
+-#include <string.h>
+-
+-static bool is_int(Value value) {
+-    return value.type == VAL_INT;
+-}
+-
+-static bool is_number(Value value) {
+-    return value.type == VAL_INT || value.type == VAL_FLOAT;
+-}
+-
+-static bool is_object_type(Value value, ObjType type) {
+-    return value.type == VAL_OBJ && value.as.obj->type == type;
+-}
+-
+-static double as_double(Value value) {
+-    return value.type == VAL_INT ? (double)value.as.integer : value.as.number;
+-}
+-
+-static int compare_strings(ObjString *a, ObjString *b) {
+-    int length = a->length < b->length ? a->length : b->length;
+-    int comparison = memcmp(a->chars, b->chars, (size_t)length);
+-    if (comparison != 0) return comparison;
+-    if (a->length < b->length) return -1;
+-    if (a->length > b->length) return 1;
+-    return 0;
+-}
+-
+-int tern_step(VM *vm) {
+-    CallFrame *frame = &vm->frames[vm->frame_count - 1];
+-    Instr *ip = frame->ip;
+-    Value *sp = vm->sp;
+-    if (ip < frame->function->code ||
+-        ip >= frame->function->code + frame->function->code_count) {
+-        vm_error(vm, 0, "execution ran past end of function");
+-        vm->sp = sp;
+-        return -1;
+-    }
+-    Instr in = *ip++;
+-#define PUSH(value)                                                          \
+-    do {                                                                     \
+-        if (sp >= vm->stack + STACK_MAX) {                                   \
+-            vm_error(vm, in.line, "stack overflow");                         \
+-            vm->sp = sp;                                                     \
+-            return -1;                                                    \
+-        }                                                                    \
+-        *sp++ = (value);                                                     \
+-    } while (0)
+-
+-#define NEED(count)                                                          \
+-    do {                                                                     \
+-        if ((size_t)(sp - frame->stack_base) < (size_t)(count)) {            \
+-            vm_error(vm, in.line, "stack underflow");                        \
+-            vm->sp = sp;                                                     \
+-            return -1;                                                    \
+-        }                                                                    \
+-    } while (0)
+-
+-        switch (in.op) {
+-            case OP_NOP:
+-                break;
+-            case OP_CONST_NIL:
+-                PUSH(NIL_VAL);
+-                break;
+-            case OP_CONST_TRUE:
+-                PUSH(BOOL_VAL(true));
+-                break;
+-            case OP_CONST_FALSE:
+-                PUSH(BOOL_VAL(false));
+-                break;
+-            case OP_CONST_INT:
+-            case OP_CONST_FLOAT:
+-            case OP_CONST_STRING:
+-                PUSH(frame->function->constants[in.c]);
+-                break;
+-            case OP_POP:
+-                NEED(1);
+-                sp--;
+-                break;
+-            case OP_DUP: {
+-                NEED(1);
+-                Value value = sp[-1];
+-                PUSH(value);
+-                break;
+-            }
+-            case OP_SWAP: {
+-                NEED(2);
+-                Value temporary = sp[-2];
+-                sp[-2] = sp[-1];
+-                sp[-1] = temporary;
+-                break;
+-            }
+-            case OP_LOAD:
+-                PUSH(frame->locals[in.c]);
+-                break;
+-            case OP_STORE:
+-                NEED(1);
+-                frame->locals[in.c] = *--sp;
+-                break;
+-            case OP_GET_GLOBAL:
+-                PUSH(vm->globals[in.c]);
+-                break;
+-            case OP_SET_GLOBAL:
+-                NEED(1);
+-                vm->globals[in.c] = *--sp;
+-                break;
+-            case OP_ADD: {
+-                NEED(2);
+-                Value a = sp[-2];
+-                Value b = sp[-1];
+-                Value result;
+-                if (is_int(a) && is_int(b)) {
+-                    result = INT_VAL((int64_t)((uint64_t)a.as.integer +
+-                                               (uint64_t)b.as.integer));
+-                } else if (is_number(a) && is_number(b)) {
+-                    result = FLOAT_VAL(as_double(a) + as_double(b));
+-                } else if (is_object_type(a, OBJ_STRING) &&
+-                           is_object_type(b, OBJ_STRING)) {
+-                    result = OBJ_VAL(concat_strings(
+-                        vm, (ObjString *)a.as.obj, (ObjString *)b.as.obj));
+-                } else {
+-                    vm_errorf(vm, in.line, "cannot add %s and %s",
+-                              value_type_name(a), value_type_name(b));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                sp -= 2;
+-                PUSH(result);
+-                break;
+-            }
+-            case OP_SUB:
+-            case OP_MUL: {
+-                NEED(2);
+-                Value a = sp[-2];
+-                Value b = sp[-1];
+-                if (!is_number(a) || !is_number(b)) {
+-                    vm_errorf(vm, in.line, "cannot %s %s and %s",
+-                              in.op == OP_SUB ? "subtract" : "multiply",
+-                              value_type_name(a), value_type_name(b));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                Value result;
+-                if (is_int(a) && is_int(b)) {
+-                    if (in.op == OP_SUB) {
+-                        result = INT_VAL((int64_t)((uint64_t)a.as.integer -
+-                                                   (uint64_t)b.as.integer));
+-                    } else {
+-                        result = INT_VAL((int64_t)((uint64_t)a.as.integer *
+-                                                   (uint64_t)b.as.integer));
+-                    }
+-                } else {
+-                    result = FLOAT_VAL(in.op == OP_SUB
+-                                           ? as_double(a) - as_double(b)
+-                                           : as_double(a) * as_double(b));
+-                }
+-                sp -= 2;
+-                PUSH(result);
+-                break;
+-            }
+-            case OP_DIV: {
+-                NEED(2);
+-                Value a = sp[-2];
+-                Value b = sp[-1];
+-                if (!is_number(a) || !is_number(b)) {
+-                    vm_errorf(vm, in.line, "cannot divide %s and %s",
+-                              value_type_name(a), value_type_name(b));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                Value result;
+-                if (is_int(a) && is_int(b)) {
+-                    if (b.as.integer == 0) {
+-                        vm_error(vm, in.line, "division by zero");
+-                        vm->sp = sp;
+-                        return -1;
+-                    }
+-                    if (a.as.integer == INT64_MIN && b.as.integer == -1) {
+-                        result = INT_VAL(INT64_MIN);
+-                    } else {
+-                        result = INT_VAL(a.as.integer / b.as.integer);
+-                    }
+-                } else {
+-                    result = FLOAT_VAL(as_double(a) / as_double(b));
+-                }
+-                sp -= 2;
+-                PUSH(result);
+-                break;
+-            }
+-            case OP_MOD: {
+-                NEED(2);
+-                Value a = sp[-2];
+-                Value b = sp[-1];
+-                if (!is_int(a) || !is_int(b)) {
+-                    vm_error(vm, in.line, "modulo requires two ints");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                if (b.as.integer == 0) {
+-                    vm_error(vm, in.line, "division by zero");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                int64_t result_value;
+-                if (a.as.integer == INT64_MIN && b.as.integer == -1) {
+-                    result_value = 0;
+-                } else {
+-                    result_value = a.as.integer % b.as.integer;
+-                }
+-                sp -= 2;
+-                PUSH(INT_VAL(result_value));
+-                break;
+-            }
+-            case OP_NEG: {
+-                NEED(1);
+-                Value value = sp[-1];
+-                if (is_int(value)) {
+-                    sp[-1] = INT_VAL((int64_t)(0 - (uint64_t)value.as.integer));
+-                } else if (value.type == VAL_FLOAT) {
+-                    sp[-1] = FLOAT_VAL(-value.as.number);
+-                } else {
+-                    vm_errorf(vm, in.line, "cannot negate %s",
+-                              value_type_name(value));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                break;
+-            }
+-            case OP_NOT:
+-                NEED(1);
+-                sp[-1] = BOOL_VAL(value_is_falsey(sp[-1]));
+-                break;
+-            case OP_EQ:
+-            case OP_NE: {
+-                NEED(2);
+-                bool equal = values_equal(sp[-2], sp[-1]);
+-                if (in.op == OP_NE) equal = !equal;
+-                sp -= 2;
+-                PUSH(BOOL_VAL(equal));
+-                break;
+-            }
+-            case OP_LT:
+-            case OP_LE:
+-            case OP_GT:
+-            case OP_GE: {
+-                NEED(2);
+-                Value a = sp[-2];
+-                Value b = sp[-1];
+-                bool result = false;
+-                if (is_int(a) && is_int(b)) {
+-                    if (in.op == OP_LT) result = a.as.integer < b.as.integer;
+-                    else if (in.op == OP_LE) result = a.as.integer <= b.as.integer;
+-                    else if (in.op == OP_GT) result = a.as.integer > b.as.integer;
+-                    else result = a.as.integer >= b.as.integer;
+-                } else if (is_number(a) && is_number(b)) {
+-                    double left = as_double(a);
+-                    double right = as_double(b);
+-                    if (in.op == OP_LT) result = left < right;
+-                    else if (in.op == OP_LE) result = left <= right;
+-                    else if (in.op == OP_GT) result = left > right;
+-                    else result = left >= right;
+-                } else if (is_object_type(a, OBJ_STRING) &&
+-                           is_object_type(b, OBJ_STRING)) {
+-                    int comparison = compare_strings((ObjString *)a.as.obj,
+-                                                     (ObjString *)b.as.obj);
+-                    if (in.op == OP_LT) result = comparison < 0;
+-                    else if (in.op == OP_LE) result = comparison <= 0;
+-                    else if (in.op == OP_GT) result = comparison > 0;
+-                    else result = comparison >= 0;
+-                } else {
+-                    vm_errorf(vm, in.line, "cannot compare %s and %s",
+-                              value_type_name(a), value_type_name(b));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                sp -= 2;
+-                PUSH(BOOL_VAL(result));
+-                break;
+-            }
+-            case OP_JMP:
+-                ip = frame->function->code + in.c;
+-                break;
+-            case OP_JZ:
+-            case OP_JNZ: {
+-                NEED(1);
+-                Value condition = *--sp;
+-                bool jump = in.op == OP_JZ ? value_is_falsey(condition)
+-                                           : !value_is_falsey(condition);
+-                if (jump) ip = frame->function->code + in.c;
+-                break;
+-            }
+-            case OP_CALL: {
+-                Function *callee = vm->functions[in.c];
+-                int argc = in.a;
+-                NEED(argc);
+-                if (vm->frame_count >= FRAMES_MAX) {
+-                    vm_error(vm, in.line, "call depth exceeded");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                Value *args = sp - argc;
+-                frame->ip = ip;
+-                CallFrame *next = &vm->frames[vm->frame_count++];
+-                next->function = callee;
+-                next->ip = callee->code;
+-                next->locals = (Value *)xmalloc(
+-                    (size_t)callee->nlocals * sizeof(Value));
+-                for (int i = 0; i < callee->nlocals; i++) {
+-                    next->locals[i] = i < argc ? args[i] : NIL_VAL;
+-                }
+-                next->stack_base = args;
+-                sp = args;
+-                frame = next;
+-                ip = frame->ip;
+-                break;
+-            }
+-            case OP_RET: {
+-                if (sp == frame->stack_base) {
+-                    vm_error(vm, in.line, "return without value");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                Value result = *--sp;
+-                Value *base = frame->stack_base;
+-                free(frame->locals);
+-                vm->frame_count--;
+-                if (vm->frame_count == 0) {
+-                    vm->sp = vm->stack;
+-                    return 1;
+-                }
+-                sp = base;
+-                *sp++ = result;
+-                frame = &vm->frames[vm->frame_count - 1];
+-                ip = frame->ip;
+-                break;
+-            }
+-            case OP_HALT:
+-                vm->sp = sp;
+-                return 1;
+-            case OP_LEN: {
+-                NEED(1);
+-                Value value = sp[-1];
+-                if (is_object_type(value, OBJ_STRING)) {
+-                    sp[-1] = INT_VAL(((ObjString *)value.as.obj)->length);
+-                } else if (is_object_type(value, OBJ_ARRAY)) {
+-                    sp[-1] = INT_VAL(((ObjArray *)value.as.obj)->count);
+-                } else {
+-                    vm_errorf(vm, in.line, "length requires a string or array, got %s",
+-                              value_type_name(value));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                break;
+-            }
+-            case OP_NEW_ARRAY: {
+-                ObjArray *array = new_array(vm);
+-                PUSH(OBJ_VAL(array));
+-                break;
+-            }
+-            case OP_APPEND: {
+-                NEED(2);
+-                Value container = sp[-2];
+-                Value value = sp[-1];
+-                if (!is_object_type(container, OBJ_ARRAY)) {
+-                    vm_errorf(vm, in.line, "cannot append to %s",
+-                              value_type_name(container));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                array_append(vm, (ObjArray *)container.as.obj, value);
+-                sp--;
+-                break;
+-            }
+-            case OP_GET_INDEX: {
+-                NEED(2);
+-                Value container = sp[-2];
+-                Value index = sp[-1];
+-                if (!is_int(index)) {
+-                    vm_error(vm, in.line, "index must be an int");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                int64_t position = index.as.integer;
+-                if (is_object_type(container, OBJ_ARRAY)) {
+-                    ObjArray *array = (ObjArray *)container.as.obj;
+-                    if (position < 0 || position >= array->count) {
+-                        vm_error(vm, in.line, "index out of bounds");
+-                        vm->sp = sp;
+-                        return -1;
+-                    }
+-                    Value result = array->values[position];
+-                    sp -= 2;
+-                    PUSH(result);
+-                } else if (is_object_type(container, OBJ_STRING)) {
+-                    ObjString *string = (ObjString *)container.as.obj;
+-                    if (position < 0 || position >= string->length) {
+-                        vm_error(vm, in.line, "index out of bounds");
+-                        vm->sp = sp;
+-                        return -1;
+-                    }
+-                    ObjString *result =
+-                        string_char_at(vm, string, (int)position);
+-                    sp -= 2;
+-                    PUSH(OBJ_VAL(result));
+-                } else {
+-                    vm_errorf(vm, in.line, "cannot index %s",
+-                              value_type_name(container));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                break;
+-            }
+-            case OP_SET_INDEX: {
+-                NEED(3);
+-                Value container = sp[-3];
+-                Value index = sp[-2];
+-                Value value = sp[-1];
+-                if (!is_int(index)) {
+-                    vm_error(vm, in.line, "index must be an int");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                if (!is_object_type(container, OBJ_ARRAY)) {
+-                    vm_errorf(vm, in.line, "cannot assign into %s",
+-                              value_type_name(container));
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                ObjArray *array = (ObjArray *)container.as.obj;
+-                int64_t position = index.as.integer;
+-                if (position < 0 || position >= array->count) {
+-                    vm_error(vm, in.line, "index out of bounds");
+-                    vm->sp = sp;
+-                    return -1;
+-                }
+-                array->values[position] = value;
+-                sp -= 2;
+-                break;
+-            }
+-            case OP_PRINT: {
+-                NEED(1);
+-                Value value = *--sp;
+-                value_print(stdout, value);
+-                fputc('\n', stdout);
+-                break;
+-            }
+-            default:
+-                vm_errorf(vm, in.line, "invalid opcode %u",
+-                          (unsigned)in.op);
+-                vm->sp = sp;
+-                return -1;
+-        }
+-    frame->ip = ip;
+-    vm->sp = sp;
+-    return 0;
+-}
+-
+-
+-#undef PUSH
+-#undef NEED
++#include "tern.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++static bool is_int(Value value) {
++    return value.type == VAL_INT;
++}
++
++static bool is_number(Value value) {
++    return value.type == VAL_INT || value.type == VAL_FLOAT;
++}
++
++static bool is_object_type(Value value, ObjType type) {
++    return value.type == VAL_OBJ && value.as.obj->type == type;
++}
++
++static double as_double(Value value) {
++    return value.type == VAL_INT ? (double)value.as.integer : value.as.number;
++}
++
++static int compare_strings(ObjString *a, ObjString *b) {
++    int length = a->length < b->length ? a->length : b->length;
++    int comparison = memcmp(a->chars, b->chars, (size_t)length);
++    if (comparison != 0) return comparison;
++    if (a->length < b->length) return -1;
++    if (a->length > b->length) return 1;
++    return 0;
++}
++
++/* Shared implementations for the fused arithmetic opcodes. */
++static bool fused_arith(VM *vm, int op, Value a, Value b, int line,
++                        Value *result) {
++    if (is_int(a) && is_int(b)) {
++        if (op == OP_ADD) {
++            *result = INT_VAL((int64_t)((uint64_t)a.as.integer +
++                                        (uint64_t)b.as.integer));
++        } else if (op == OP_SUB) {
++            *result = INT_VAL((int64_t)((uint64_t)a.as.integer -
++                                        (uint64_t)b.as.integer));
++        } else {
++            *result = INT_VAL((int64_t)((uint64_t)a.as.integer *
++                                        (uint64_t)b.as.integer));
++        }
++        return true;
++    }
++    if (is_number(a) && is_number(b)) {
++        double x = as_double(a);
++        double y = as_double(b);
++        *result = FLOAT_VAL(op == OP_ADD ? x + y : (op == OP_SUB ? x - y
++                                                                : x * y));
++        return true;
++    }
++    if (op == OP_ADD && is_object_type(a, OBJ_STRING) &&
++        is_object_type(b, OBJ_STRING)) {
++        *result = OBJ_VAL(concat_strings(vm, (ObjString *)a.as.obj,
++                                         (ObjString *)b.as.obj));
++        return true;
++    }
++    vm_errorf(vm, line, op == OP_ADD ? "cannot add %s and %s"
++                           : (op == OP_SUB ? "cannot subtract %s and %s"
++                                           : "cannot multiply %s and %s"),
++              value_type_name(a), value_type_name(b));
++    return false;
++}
++
++static bool fused_compare(VM *vm, int op, Value a, Value b, int line,
++                          bool *result) {
++    if (is_int(a) && is_int(b)) {
++        if (op == OP_LT) *result = a.as.integer < b.as.integer;
++        else if (op == OP_LE) *result = a.as.integer <= b.as.integer;
++        else if (op == OP_GT) *result = a.as.integer > b.as.integer;
++        else *result = a.as.integer >= b.as.integer;
++        return true;
++    }
++    if (is_number(a) && is_number(b)) {
++        double x = as_double(a);
++        double y = as_double(b);
++        if (op == OP_LT) *result = x < y;
++        else if (op == OP_LE) *result = x <= y;
++        else if (op == OP_GT) *result = x > y;
++        else *result = x >= y;
++        return true;
++    }
++    if (is_object_type(a, OBJ_STRING) && is_object_type(b, OBJ_STRING)) {
++        int comparison =
++            compare_strings((ObjString *)a.as.obj, (ObjString *)b.as.obj);
++        if (op == OP_LT) *result = comparison < 0;
++        else if (op == OP_LE) *result = comparison <= 0;
++        else if (op == OP_GT) *result = comparison > 0;
++        else *result = comparison >= 0;
++        return true;
++    }
++    vm_errorf(vm, line, "cannot compare %s and %s", value_type_name(a),
++              value_type_name(b));
++    return false;
++}
++
++int tern_step(VM *vm) {
++    CallFrame *frame = &vm->frames[vm->frame_count - 1];
++    Instr *ip = frame->ip;
++    Value *sp = vm->sp;
++    static void *dispatch_table[] = {
++        [OP_NOP] = &&L_NOP,
++        [OP_CONST_NIL] = &&L_CONST_NIL,
++        [OP_CONST_TRUE] = &&L_CONST_TRUE,
++        [OP_CONST_FALSE] = &&L_CONST_FALSE,
++        [OP_CONST_INT] = &&L_CONST_INT,
++        [OP_CONST_FLOAT] = &&L_CONST_FLOAT,
++        [OP_CONST_STRING] = &&L_CONST_STRING,
++        [OP_POP] = &&L_POP,
++        [OP_DUP] = &&L_DUP,
++        [OP_SWAP] = &&L_SWAP,
++        [OP_LOAD] = &&L_LOAD,
++        [OP_STORE] = &&L_STORE,
++        [OP_GET_GLOBAL] = &&L_GET_GLOBAL,
++        [OP_SET_GLOBAL] = &&L_SET_GLOBAL,
++        [OP_ADD] = &&L_ADD,
++        [OP_SUB] = &&L_SUB,
++        [OP_MUL] = &&L_MUL,
++        [OP_DIV] = &&L_DIV,
++        [OP_MOD] = &&L_MOD,
++        [OP_NEG] = &&L_NEG,
++        [OP_NOT] = &&L_NOT,
++        [OP_EQ] = &&L_EQ,
++        [OP_NE] = &&L_NE,
++        [OP_LT] = &&L_LT,
++        [OP_LE] = &&L_LE,
++        [OP_GT] = &&L_GT,
++        [OP_GE] = &&L_GE,
++        [OP_JMP] = &&L_JMP,
++        [OP_JZ] = &&L_JZ,
++        [OP_JNZ] = &&L_JNZ,
++        [OP_CALL] = &&L_CALL,
++        [OP_RET] = &&L_RET,
++        [OP_HALT] = &&L_HALT,
++        [OP_LEN] = &&L_LEN,
++        [OP_NEW_ARRAY] = &&L_NEW_ARRAY,
++        [OP_APPEND] = &&L_APPEND,
++        [OP_GET_INDEX] = &&L_GET_INDEX,
++        [OP_SET_INDEX] = &&L_SET_INDEX,
++        [OP_PRINT] = &&L_PRINT,
++        [OP_ADD_LOCAL_IMM] = &&L_ADD_LOCAL_IMM,
++        [OP_SUB_LOCAL_IMM] = &&L_SUB_LOCAL_IMM,
++        [OP_MUL_LOCAL_IMM] = &&L_MUL_LOCAL_IMM,
++        [OP_ADD_LOCAL_IMM_STORE] = &&L_ADD_LOCAL_IMM_STORE,
++        [OP_SUB_LOCAL_IMM_STORE] = &&L_SUB_LOCAL_IMM_STORE,
++        [OP_LT_LOCAL_IMM] = &&L_LT_LOCAL_IMM,
++        [OP_LE_LOCAL_IMM] = &&L_LE_LOCAL_IMM,
++        [OP_GT_LOCAL_IMM] = &&L_GT_LOCAL_IMM,
++        [OP_GE_LOCAL_IMM] = &&L_GE_LOCAL_IMM,
++        [OP_EQ_LOCAL_IMM] = &&L_EQ_LOCAL_IMM,
++        [OP_NE_LOCAL_IMM] = &&L_NE_LOCAL_IMM,
++        [OP_ADD_LOCALS] = &&L_ADD_LOCALS,
++        [OP_SUB_LOCALS] = &&L_SUB_LOCALS,
++        [OP_MUL_LOCALS] = &&L_MUL_LOCALS,
++        [OP_ADD_GLOBAL_LOCAL] = &&L_ADD_GLOBAL_LOCAL,
++        [OP_ADD_CONST] = &&L_INVALID,
++        [OP_SUB_CONST] = &&L_INVALID,
++        [OP_MUL_CONST] = &&L_INVALID,
++        [OP_LT_CONST] = &&L_INVALID,
++        [OP_LE_CONST] = &&L_INVALID,
++        [OP_GT_CONST] = &&L_INVALID,
++        [OP_GE_CONST] = &&L_INVALID,
++        [OP_EQ_CONST] = &&L_INVALID,
++        [OP_NE_CONST] = &&L_INVALID,
++        [OP_ADD_LOCALS_STORE] = &&L_ADD_LOCALS_STORE,
++        [OP_SUB_LOCALS_STORE] = &&L_SUB_LOCALS_STORE,
++        [OP_MUL_LOCALS_STORE] = &&L_MUL_LOCALS_STORE,
++        [OP_ADD_TO_LOCAL] = &&L_INVALID,
++        [OP_ADD_LOCAL_CONST] = &&L_INVALID,
++        [OP_SUB_LOCAL_CONST] = &&L_INVALID,
++        [OP_MUL_LOCAL_CONST] = &&L_INVALID,
++        [OP_MUL_ADD_TO_LOCAL] = &&L_MUL_ADD_TO_LOCAL,
++        [OP_INDEX_ADD_TO_LOCAL] = &&L_INDEX_ADD_TO_LOCAL,
++        [OP_JLT_LOCAL_IMM] = &&L_JLT_LOCAL_IMM,
++        [OP_JLE_LOCAL_IMM] = &&L_JLE_LOCAL_IMM,
++        [OP_JGT_LOCAL_IMM] = &&L_JGT_LOCAL_IMM,
++        [OP_JGE_LOCAL_IMM] = &&L_JGE_LOCAL_IMM,
++        [OP_JEQ_LOCAL_IMM] = &&L_JEQ_LOCAL_IMM,
++        [OP_JNE_LOCAL_IMM] = &&L_JNE_LOCAL_IMM,
++        [OP_ABORT] = &&L_ABORT,
++        [OP_COUNT] = &&L_INVALID,
++    };
++#define DISPATCH()                                                           \
++    do {                                                                     \
++        in = *ip++;                                                          \
++        goto *dispatch_table[in.op];                                         \
++    } while (0)
++#define PUSH(value)                                                          \
++    do {                                                                     \
++        if (sp >= vm->stack + STACK_MAX) {                                   \
++            vm_error(vm, in.line, "stack overflow");                         \
++            vm->sp = sp;                                                     \
++            return -1;                                                    \
++        }                                                                    \
++        *sp++ = (value);                                                     \
++    } while (0)
++
++#define NEED(count)                                                          \
++    do {                                                                     \
++        if ((size_t)(sp - frame->stack_base) < (size_t)(count)) {            \
++            vm_error(vm, in.line, "stack underflow");                        \
++            vm->sp = sp;                                                     \
++            return -1;                                                    \
++        }                                                                    \
++    } while (0)
++
++/* A fused sequence would have pushed this many temporary values in the
++   baseline; reject when there is not enough operand-stack room for them. */
++#define AHEAD(count)                                                         \
++    do {                                                                     \
++        if ((size_t)(sp - vm->stack) + (size_t)(count) > STACK_MAX) {        \
++            vm_error(vm, in.line, "stack overflow");                         \
++            vm->sp = sp;                                                     \
++            return -1;                                                    \
++        }                                                                    \
++    } while (0)
++
++    Instr in;
++    DISPATCH();
++            L_NOP:
++                DISPATCH();
++            L_CONST_NIL:
++                PUSH(NIL_VAL);
++                DISPATCH();
++            L_CONST_TRUE:
++                PUSH(BOOL_VAL(true));
++                DISPATCH();
++            L_CONST_FALSE:
++                PUSH(BOOL_VAL(false));
++                DISPATCH();
++            L_CONST_INT:
++            L_CONST_FLOAT:
++            L_CONST_STRING:
++                PUSH(frame->function->constants[in.c]);
++                DISPATCH();
++            L_POP:
++                NEED(1);
++                sp--;
++                DISPATCH();
++            L_DUP: {
++                NEED(1);
++                Value value = sp[-1];
++                PUSH(value);
++                DISPATCH();
++            }
++            L_SWAP: {
++                NEED(2);
++                Value temporary = sp[-2];
++                sp[-2] = sp[-1];
++                sp[-1] = temporary;
++                DISPATCH();
++            }
++            L_LOAD:
++                PUSH(frame->locals[in.c]);
++                DISPATCH();
++            L_STORE:
++                NEED(1);
++                frame->locals[in.c] = *--sp;
++                DISPATCH();
++            L_GET_GLOBAL:
++                PUSH(vm->globals[in.c]);
++                DISPATCH();
++            L_SET_GLOBAL:
++                NEED(1);
++                vm->globals[in.c] = *--sp;
++                DISPATCH();
++            L_ADD: {
++                NEED(2);
++                Value a = sp[-2];
++                Value b = sp[-1];
++                Value result;
++                if (is_int(a) && is_int(b)) {
++                    result = INT_VAL((int64_t)((uint64_t)a.as.integer +
++                                               (uint64_t)b.as.integer));
++                } else if (is_number(a) && is_number(b)) {
++                    result = FLOAT_VAL(as_double(a) + as_double(b));
++                } else if (is_object_type(a, OBJ_STRING) &&
++                           is_object_type(b, OBJ_STRING)) {
++                    vm->sp = sp;
++                    result = OBJ_VAL(concat_strings(
++                        vm, (ObjString *)a.as.obj, (ObjString *)b.as.obj));
++                } else {
++                    vm_errorf(vm, in.line, "cannot add %s and %s",
++                              value_type_name(a), value_type_name(b));
++                    vm->sp = sp;
++                    return -1;
++                }
++                sp -= 2;
++                PUSH(result);
++                DISPATCH();
++            }
++            L_SUB:
++            L_MUL: {
++                NEED(2);
++                Value a = sp[-2];
++                Value b = sp[-1];
++                if (!is_number(a) || !is_number(b)) {
++                    vm_errorf(vm, in.line, "cannot %s %s and %s",
++                              in.op == OP_SUB ? "subtract" : "multiply",
++                              value_type_name(a), value_type_name(b));
++                    vm->sp = sp;
++                    return -1;
++                }
++                Value result;
++                if (is_int(a) && is_int(b)) {
++                    if (in.op == OP_SUB) {
++                        result = INT_VAL((int64_t)((uint64_t)a.as.integer -
++                                                   (uint64_t)b.as.integer));
++                    } else {
++                        result = INT_VAL((int64_t)((uint64_t)a.as.integer *
++                                                   (uint64_t)b.as.integer));
++                    }
++                } else {
++                    result = FLOAT_VAL(in.op == OP_SUB
++                                           ? as_double(a) - as_double(b)
++                                           : as_double(a) * as_double(b));
++                }
++                sp -= 2;
++                PUSH(result);
++                DISPATCH();
++            }
++            L_DIV: {
++                NEED(2);
++                Value a = sp[-2];
++                Value b = sp[-1];
++                if (!is_number(a) || !is_number(b)) {
++                    vm_errorf(vm, in.line, "cannot divide %s and %s",
++                              value_type_name(a), value_type_name(b));
++                    vm->sp = sp;
++                    return -1;
++                }
++                Value result;
++                if (is_int(a) && is_int(b)) {
++                    if (b.as.integer == 0) {
++                        vm_error(vm, in.line, "division by zero");
++                        vm->sp = sp;
++                        return -1;
++                    }
++                    if (a.as.integer == INT64_MIN && b.as.integer == -1) {
++                        result = INT_VAL(INT64_MIN);
++                    } else {
++                        result = INT_VAL(a.as.integer / b.as.integer);
++                    }
++                } else {
++                    result = FLOAT_VAL(as_double(a) / as_double(b));
++                }
++                sp -= 2;
++                PUSH(result);
++                DISPATCH();
++            }
++            L_MOD: {
++                NEED(2);
++                Value a = sp[-2];
++                Value b = sp[-1];
++                if (!is_int(a) || !is_int(b)) {
++                    vm_error(vm, in.line, "modulo requires two ints");
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (b.as.integer == 0) {
++                    vm_error(vm, in.line, "division by zero");
++                    vm->sp = sp;
++                    return -1;
++                }
++                int64_t result_value;
++                if (a.as.integer == INT64_MIN && b.as.integer == -1) {
++                    result_value = 0;
++                } else {
++                    result_value = a.as.integer % b.as.integer;
++                }
++                sp -= 2;
++                PUSH(INT_VAL(result_value));
++                DISPATCH();
++            }
++            L_NEG: {
++                NEED(1);
++                Value value = sp[-1];
++                if (is_int(value)) {
++                    sp[-1] = INT_VAL((int64_t)(0 - (uint64_t)value.as.integer));
++                } else if (value.type == VAL_FLOAT) {
++                    sp[-1] = FLOAT_VAL(-value.as.number);
++                } else {
++                    vm_errorf(vm, in.line, "cannot negate %s",
++                              value_type_name(value));
++                    vm->sp = sp;
++                    return -1;
++                }
++                DISPATCH();
++            }
++            L_NOT:
++                NEED(1);
++                sp[-1] = BOOL_VAL(value_is_falsey(sp[-1]));
++                DISPATCH();
++            L_EQ:
++            L_NE: {
++                NEED(2);
++                bool equal = values_equal(sp[-2], sp[-1]);
++                if (in.op == OP_NE) equal = !equal;
++                sp -= 2;
++                PUSH(BOOL_VAL(equal));
++                DISPATCH();
++            }
++            L_LT:
++            L_LE:
++            L_GT:
++            L_GE: {
++                NEED(2);
++                Value a = sp[-2];
++                Value b = sp[-1];
++                bool result = false;
++                if (is_int(a) && is_int(b)) {
++                    if (in.op == OP_LT) result = a.as.integer < b.as.integer;
++                    else if (in.op == OP_LE) result = a.as.integer <= b.as.integer;
++                    else if (in.op == OP_GT) result = a.as.integer > b.as.integer;
++                    else result = a.as.integer >= b.as.integer;
++                } else if (is_number(a) && is_number(b)) {
++                    double left = as_double(a);
++                    double right = as_double(b);
++                    if (in.op == OP_LT) result = left < right;
++                    else if (in.op == OP_LE) result = left <= right;
++                    else if (in.op == OP_GT) result = left > right;
++                    else result = left >= right;
++                } else if (is_object_type(a, OBJ_STRING) &&
++                           is_object_type(b, OBJ_STRING)) {
++                    int comparison = compare_strings((ObjString *)a.as.obj,
++                                                     (ObjString *)b.as.obj);
++                    if (in.op == OP_LT) result = comparison < 0;
++                    else if (in.op == OP_LE) result = comparison <= 0;
++                    else if (in.op == OP_GT) result = comparison > 0;
++                    else result = comparison >= 0;
++                } else {
++                    vm_errorf(vm, in.line, "cannot compare %s and %s",
++                              value_type_name(a), value_type_name(b));
++                    vm->sp = sp;
++                    return -1;
++                }
++                sp -= 2;
++                PUSH(BOOL_VAL(result));
++                DISPATCH();
++            }
++            L_JMP:
++                ip = frame->function->code + in.c;
++                DISPATCH();
++            L_JZ:
++            L_JNZ: {
++                NEED(1);
++                Value condition = *--sp;
++                bool jump = in.op == OP_JZ ? value_is_falsey(condition)
++                                           : !value_is_falsey(condition);
++                if (jump) ip = frame->function->code + in.c;
++                DISPATCH();
++            }
++            L_CALL: {
++                Function *callee = vm->functions[in.c];
++                int argc = in.a;
++                NEED(argc);
++                if (vm->frame_count >= FRAMES_MAX) {
++                    vm_error(vm, in.line, "call depth exceeded");
++                    vm->sp = sp;
++                    return -1;
++                }
++                Value *args = sp - argc;
++                frame->ip = ip;
++                CallFrame *next = &vm->frames[vm->frame_count];
++                next->function = callee;
++                next->ip = callee->code;
++                next->locals = vm_push_locals(vm, callee->nlocals);
++                for (int i = 0; i < callee->nlocals; i++) {
++                    next->locals[i] = i < argc ? args[i] : NIL_VAL;
++                }
++                next->stack_base = args;
++                vm->frame_count++;
++                sp = args;
++                frame = next;
++                ip = frame->ip;
++                vm->sp = sp;
++                DISPATCH();
++            }
++            L_RET: {
++                if (sp == frame->stack_base) {
++                    vm_error(vm, in.line, "return without value");
++                    vm->sp = sp;
++                    return -1;
++                }
++                Value result = *--sp;
++                Value *base = frame->stack_base;
++                vm->locals_top -= frame->function->nlocals;
++                vm->frame_count--;
++                if (vm->frame_count == 0) {
++                    vm->sp = vm->stack;
++                    return 1;
++                }
++                sp = base;
++                *sp++ = result;
++                frame = &vm->frames[vm->frame_count - 1];
++                ip = frame->ip;
++                vm->sp = sp;
++                DISPATCH();
++            }
++            L_HALT:
++                vm->sp = sp;
++                return 1;
++            L_LEN: {
++                NEED(1);
++                Value value = sp[-1];
++                if (is_object_type(value, OBJ_STRING)) {
++                    sp[-1] = INT_VAL(((ObjString *)value.as.obj)->length);
++                } else if (is_object_type(value, OBJ_ARRAY)) {
++                    sp[-1] = INT_VAL(((ObjArray *)value.as.obj)->count);
++                } else {
++                    vm_errorf(vm, in.line, "length requires a string or array, got %s",
++                              value_type_name(value));
++                    vm->sp = sp;
++                    return -1;
++                }
++                DISPATCH();
++            }
++            L_NEW_ARRAY: {
++                vm->sp = sp;
++                ObjArray *array = new_array(vm);
++                PUSH(OBJ_VAL(array));
++                DISPATCH();
++            }
++            L_APPEND: {
++                NEED(2);
++                Value container = sp[-2];
++                Value value = sp[-1];
++                if (!is_object_type(container, OBJ_ARRAY)) {
++                    vm_errorf(vm, in.line, "cannot append to %s",
++                              value_type_name(container));
++                    vm->sp = sp;
++                    return -1;
++                }
++                array_append(vm, (ObjArray *)container.as.obj, value);
++                sp--;
++                DISPATCH();
++            }
++            L_GET_INDEX: {
++                NEED(2);
++                Value container = sp[-2];
++                Value index = sp[-1];
++                if (!is_int(index)) {
++                    vm_error(vm, in.line, "index must be an int");
++                    vm->sp = sp;
++                    return -1;
++                }
++                int64_t position = index.as.integer;
++                if (is_object_type(container, OBJ_ARRAY)) {
++                    ObjArray *array = (ObjArray *)container.as.obj;
++                    if (position < 0 || position >= array->count) {
++                        vm_error(vm, in.line, "index out of bounds");
++                        vm->sp = sp;
++                        return -1;
++                    }
++                    Value result = array->values[position];
++                    sp -= 2;
++                    PUSH(result);
++                } else if (is_object_type(container, OBJ_STRING)) {
++                    ObjString *string = (ObjString *)container.as.obj;
++                    if (position < 0 || position >= string->length) {
++                        vm_error(vm, in.line, "index out of bounds");
++                        vm->sp = sp;
++                        return -1;
++                    }
++                    vm->sp = sp;
++                    ObjString *result =
++                        string_char_at(vm, string, (int)position);
++                    sp -= 2;
++                    PUSH(OBJ_VAL(result));
++                } else {
++                    vm_errorf(vm, in.line, "cannot index %s",
++                              value_type_name(container));
++                    vm->sp = sp;
++                    return -1;
++                }
++                DISPATCH();
++            }
++            L_SET_INDEX: {
++                NEED(3);
++                Value container = sp[-3];
++                Value index = sp[-2];
++                Value value = sp[-1];
++                if (!is_int(index)) {
++                    vm_error(vm, in.line, "index must be an int");
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (!is_object_type(container, OBJ_ARRAY)) {
++                    vm_errorf(vm, in.line, "cannot assign into %s",
++                              value_type_name(container));
++                    vm->sp = sp;
++                    return -1;
++                }
++                ObjArray *array = (ObjArray *)container.as.obj;
++                int64_t position = index.as.integer;
++                if (position < 0 || position >= array->count) {
++                    vm_error(vm, in.line, "index out of bounds");
++                    vm->sp = sp;
++                    return -1;
++                }
++                array->values[position] = value;
++                sp -= 2;
++                DISPATCH();
++            }
++            L_PRINT: {
++                NEED(1);
++                Value value = *--sp;
++                value_print(stdout, value);
++                fputc('\n', stdout);
++                DISPATCH();
++            }
++            L_ADD_LOCAL_IMM: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_ADD, frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c), in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_SUB_LOCAL_IMM: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_SUB, frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c), in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_MUL_LOCAL_IMM: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_MUL, frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c), in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_ADD_LOCAL_IMM_STORE: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_ADD, frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c), in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                frame->locals[in.b] = result;
++                DISPATCH();
++            }
++            L_SUB_LOCAL_IMM_STORE: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_SUB, frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c), in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                frame->locals[in.b] = result;
++                DISPATCH();
++            }
++            L_LT_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_LT, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = BOOL_VAL(result);
++                DISPATCH();
++            }
++            L_LE_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_LE, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = BOOL_VAL(result);
++                DISPATCH();
++            }
++            L_GT_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_GT, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = BOOL_VAL(result);
++                DISPATCH();
++            }
++            L_GE_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_GE, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = BOOL_VAL(result);
++                DISPATCH();
++            }
++            L_EQ_LOCAL_IMM: {
++                AHEAD(2);
++                bool equal = values_equal(frame->locals[in.a],
++                                          INT_VAL((int64_t)in.c));
++                *sp++ = BOOL_VAL(equal);
++                DISPATCH();
++            }
++            L_NE_LOCAL_IMM: {
++                AHEAD(2);
++                bool equal = values_equal(frame->locals[in.a],
++                                          INT_VAL((int64_t)in.c));
++                *sp++ = BOOL_VAL(!equal);
++                DISPATCH();
++            }
++            L_JLT_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_LT, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (result) ip = frame->function->code + in.b;
++                DISPATCH();
++            }
++            L_JLE_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_LE, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (result) ip = frame->function->code + in.b;
++                DISPATCH();
++            }
++            L_JGT_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_GT, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (result) ip = frame->function->code + in.b;
++                DISPATCH();
++            }
++            L_JGE_LOCAL_IMM: {
++                AHEAD(2);
++                bool result;
++                if (!fused_compare(vm, OP_GE, frame->locals[in.a],
++                                   INT_VAL((int64_t)in.c), in.line,
++                                   &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                if (result) ip = frame->function->code + in.b;
++                DISPATCH();
++            }
++            L_JEQ_LOCAL_IMM: {
++                AHEAD(2);
++                if (values_equal(frame->locals[in.a],
++                                 INT_VAL((int64_t)in.c))) {
++                    ip = frame->function->code + in.b;
++                }
++                DISPATCH();
++            }
++            L_JNE_LOCAL_IMM: {
++                AHEAD(2);
++                if (!values_equal(frame->locals[in.a],
++                                  INT_VAL((int64_t)in.c))) {
++                    ip = frame->function->code + in.b;
++                }
++                DISPATCH();
++            }
++            L_ADD_LOCALS: {
++                AHEAD(2);
++                Value result;
++                vm->sp = sp;
++                if (!fused_arith(vm, OP_ADD, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_SUB_LOCALS: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_SUB, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_MUL_LOCALS: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_MUL, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_ADD_LOCALS_STORE: {
++                AHEAD(2);
++                Value result;
++                vm->sp = sp;
++                if (!fused_arith(vm, OP_ADD, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    return -1;
++                }
++                frame->locals[in.c] = result;
++                DISPATCH();
++            }
++            L_SUB_LOCALS_STORE: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_SUB, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                frame->locals[in.c] = result;
++                DISPATCH();
++            }
++            L_MUL_LOCALS_STORE: {
++                AHEAD(2);
++                Value result;
++                if (!fused_arith(vm, OP_MUL, frame->locals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                frame->locals[in.c] = result;
++                DISPATCH();
++            }
++            L_ADD_GLOBAL_LOCAL: {
++                AHEAD(2);
++                Value result;
++                vm->sp = sp;
++                if (!fused_arith(vm, OP_ADD, vm->globals[in.a],
++                                 frame->locals[in.b], in.line, &result)) {
++                    return -1;
++                }
++                *sp++ = result;
++                DISPATCH();
++            }
++            L_MUL_ADD_TO_LOCAL: {
++                AHEAD(3);
++                Value square;
++                if (!fused_arith(vm, OP_MUL, frame->locals[in.b],
++                                 frame->locals[in.b], in.c, &square)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                Value result;
++                if (!fused_arith(vm, OP_ADD, frame->locals[in.a], square,
++                                 in.line, &result)) {
++                    vm->sp = sp;
++                    return -1;
++                }
++                frame->locals[in.a] = result;
++                DISPATCH();
++            }
++            L_INDEX_ADD_TO_LOCAL: {
++                AHEAD(3);
++                int instruction_index =
++                    (int)(ip - frame->function->code) - 1;
++                int get_line = frame->function->line2 != NULL
++                                   ? frame->function->line2[instruction_index]
++                                   : in.line;
++                Value container = frame->locals[in.b];
++                Value index = frame->locals[in.c];
++                Value element;
++                if (!is_int(index)) {
++                    vm_error(vm, get_line, "index must be an int");
++                    vm->sp = sp;
++                    return -1;
++                }
++                int64_t position = index.as.integer;
++                if (is_object_type(container, OBJ_ARRAY)) {
++                    ObjArray *array = (ObjArray *)container.as.obj;
++                    if (position < 0 || position >= array->count) {
++                        vm_error(vm, get_line, "index out of bounds");
++                        vm->sp = sp;
++                        return -1;
++                    }
++                    element = array->values[position];
++                } else if (is_object_type(container, OBJ_STRING)) {
++                    ObjString *string = (ObjString *)container.as.obj;
++                    if (position < 0 || position >= string->length) {
++                        vm_error(vm, get_line, "index out of bounds");
++                        vm->sp = sp;
++                        return -1;
++                    }
++                    vm->sp = sp;
++                    element = OBJ_VAL(
++                        string_char_at(vm, string, (int)position));
++                } else {
++                    vm_errorf(vm, get_line, "cannot index %s",
++                              value_type_name(container));
++                    vm->sp = sp;
++                    return -1;
++                }
++                *sp = element;
++                vm->sp = sp + 1;
++                Value result;
++                bool ok = fused_arith(vm, OP_ADD, frame->locals[in.a],
++                                      element, in.line, &result);
++                vm->sp = sp;
++                if (!ok) return -1;
++                frame->locals[in.a] = result;
++                DISPATCH();
++            }
++            L_ABORT:
++                vm_error(vm, in.line, "execution ran past end of function");
++                vm->sp = sp;
++                return -1;
++            L_INVALID:
++                vm_errorf(vm, in.line, "invalid opcode %u",
++                          (unsigned)in.op);
++                vm->sp = sp;
++                return -1;
++}
++
++
++#undef DISPATCH
++#undef PUSH
++#undef NEED
+diff -ruN baseline/src/tern.h candidate/src/tern.h
+--- baseline/src/tern.h	2026-12-30 02:47:41.594319300 +0800
++++ candidate/src/tern.h	2026-12-30 02:41:36.587277000 +0800
+@@ -131,6 +131,47 @@
+     OP_GET_INDEX,
+     OP_SET_INDEX,
+     OP_PRINT,
++    /* Internal fused opcodes emitted by the loader peephole pass. */
++    OP_ADD_LOCAL_IMM,
++    OP_SUB_LOCAL_IMM,
++    OP_MUL_LOCAL_IMM,
++    OP_ADD_LOCAL_IMM_STORE,
++    OP_SUB_LOCAL_IMM_STORE,
++    OP_LT_LOCAL_IMM,
++    OP_LE_LOCAL_IMM,
++    OP_GT_LOCAL_IMM,
++    OP_GE_LOCAL_IMM,
++    OP_EQ_LOCAL_IMM,
++    OP_NE_LOCAL_IMM,
++    OP_ADD_LOCALS,
++    OP_SUB_LOCALS,
++    OP_MUL_LOCALS,
++    OP_ADD_GLOBAL_LOCAL,
++    OP_ADD_CONST,
++    OP_SUB_CONST,
++    OP_MUL_CONST,
++    OP_LT_CONST,
++    OP_LE_CONST,
++    OP_GT_CONST,
++    OP_GE_CONST,
++    OP_EQ_CONST,
++    OP_NE_CONST,
++    OP_ADD_LOCALS_STORE,
++    OP_SUB_LOCALS_STORE,
++    OP_MUL_LOCALS_STORE,
++    OP_ADD_TO_LOCAL,
++    OP_ADD_LOCAL_CONST,
++    OP_SUB_LOCAL_CONST,
++    OP_MUL_LOCAL_CONST,
++    OP_MUL_ADD_TO_LOCAL,
++    OP_INDEX_ADD_TO_LOCAL,
++    OP_JLT_LOCAL_IMM,
++    OP_JLE_LOCAL_IMM,
++    OP_JGT_LOCAL_IMM,
++    OP_JGE_LOCAL_IMM,
++    OP_JEQ_LOCAL_IMM,
++    OP_JNE_LOCAL_IMM,
++    OP_ABORT,
+     OP_COUNT
+ } OpCode;
+ 
+@@ -157,6 +198,7 @@
+     Value *constants;
+     int const_count;
+     int const_capacity;
++    int32_t *line2;
+ } Function;
+ 
+ typedef struct {
+@@ -173,6 +215,10 @@
+     Value *stack;
+     Value *sp;
+ 
++    Value *locals_stack;
++    Value *locals_top;
++    size_t locals_capacity;
++
+     Value *globals;
+     int global_count;
+     int global_capacity;
+@@ -233,6 +279,7 @@
+ 
+ void vm_init(VM *vm);
+ void vm_free(VM *vm);
++Value *vm_push_locals(VM *vm, int count);
+ int tern_step(VM *vm);
+ bool vm_run(VM *vm, Function *entry);
+ void vm_error(VM *vm, int line, const char *message);
+diff -ruN baseline/src/vm.c candidate/src/vm.c
+--- baseline/src/vm.c	2026-12-30 02:47:41.636072000 +0800
++++ candidate/src/vm.c	2026-12-30 02:41:36.723193300 +0800
+@@ -31,33 +31,66 @@
+ }
+ 
+ void vm_free(VM *vm) {
+-    for (int i = 0; i < vm->frame_count; i++) {
+-        free(vm->frames[i].locals);
+-    }
+     for (int i = 0; i < vm->function_count; i++) {
+         Function *function = vm->functions[i];
+         free(function->name);
+         free(function->code);
++        free(function->line2);
+         free(function->constants);
+         free(function);
+     }
+     free(vm->functions);
+     free(vm->globals);
+     free(vm->stack);
++    free(vm->locals_stack);
+     free_all_objects(vm);
+ }
+ 
++/*
++ * Reserve `count` local slots on the VM's contiguous locals stack.  Frames
++ * keep pointers into this stack, so if the backing allocation moves we fix up
++ * every active frame's pointer.  The caller must assign the returned pointer
++ * to the new frame only after this call (the frame is not yet counted).
++ */
++Value *vm_push_locals(VM *vm, int count) {
++    size_t used = vm->locals_stack != NULL
++                      ? (size_t)(vm->locals_top - vm->locals_stack)
++                      : 0;
++    size_t needed = used + (size_t)count;
++    if (needed > vm->locals_capacity) {
++        size_t capacity = vm->locals_capacity < 256 ? 256 : vm->locals_capacity;
++        while (capacity < needed) capacity *= 2;
++        Value *old = vm->locals_stack;
++        vm->locals_stack =
++            (Value *)xrealloc(vm->locals_stack, capacity * sizeof(Value));
++        if (vm->locals_stack != old) {
++            for (int i = 0; i < vm->frame_count; i++) {
++                if (vm->frames[i].locals != NULL) {
++                    vm->frames[i].locals =
++                        vm->locals_stack + (vm->frames[i].locals - old);
++                }
++            }
++            vm->locals_top = vm->locals_stack + used;
++        }
++        vm->locals_capacity = capacity;
++    }
++    Value *result = vm->locals_top;
++    vm->locals_top += count;
++    return result;
++}
++
+ bool vm_run(VM *vm, Function *entry) {
+     vm->gc_enabled = true;
+     vm->gc_stress = getenv("TERN_GC_STRESS") != NULL;
+     vm->had_error = false;
+     vm->frame_count = 0;
+     vm->sp = vm->stack;
++    vm->locals_top = vm->locals_stack;
+ 
+     CallFrame *frame = &vm->frames[vm->frame_count++];
+     frame->function = entry;
+     frame->ip = entry->code;
+-    frame->locals = (Value *)xmalloc((size_t)entry->nlocals * sizeof(Value));
++    frame->locals = vm_push_locals(vm, entry->nlocals);
+     for (int i = 0; i < entry->nlocals; i++) frame->locals[i] = NIL_VAL;
+     frame->stack_base = vm->sp;
+ 
+diff -ruN baseline/tests/added/arith_compare_edges.expected candidate/tests/added/arith_compare_edges.expected
+--- baseline/tests/added/arith_compare_edges.expected	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/arith_compare_edges.expected	2026-12-30 02:43:25.989175300 +0800
+@@ -0,0 +1,11 @@
++-9223372036854775807
++-2
++-1
++3
++true
++true
++12
++10
++nil
++true
++false
+diff -ruN baseline/tests/added/arith_compare_edges.tern candidate/tests/added/arith_compare_edges.tern
+--- baseline/tests/added/arith_compare_edges.tern	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/arith_compare_edges.tern	2026-12-30 02:43:38.682084000 +0800
+@@ -0,0 +1,69 @@
++# Arithmetic and comparison edge cases, plus fused loop patterns.
++.func main 0 4
++  CONST_INT 9223372036854775807
++  CONST_INT 2
++  ADD
++  PRINT
++  CONST_INT -7
++  CONST_INT 3
++  DIV
++  PRINT
++  CONST_INT -7
++  CONST_INT 3
++  MOD
++  PRINT
++  CONST_FLOAT 1.5
++  CONST_INT 2
++  MUL
++  PRINT
++  CONST_INT 1
++  CONST_FLOAT 2.0
++  LT
++  PRINT
++  CONST_INT 1
++  CONST_FLOAT 1.0
++  EQ
++  PRINT
++  CONST_INT 0
++  STORE 0
++  CONST_INT 1
++  STORE 1
++loop:
++  LOAD 1
++  CONST_INT 10
++  LT
++  JZ done
++  LOAD 0
++  LOAD 1
++  ADD
++  STORE 0
++  LOAD 1
++  CONST_INT 3
++  ADD
++  STORE 1
++  JMP loop
++done:
++  LOAD 0
++  PRINT
++  LOAD 1
++  PRINT
++  LOAD 2
++  PRINT
++  CONST_INT 5
++  STORE 2
++  LOAD 2
++  CONST_INT 4
++  GT
++  PRINT
++  CONST_FALSE
++  JZ zero
++  CONST_INT 99
++  PRINT
++zero:
++  LOAD 2
++  CONST_INT 5
++  NE
++  PRINT
++  CONST_NIL
++  RET
++.end
+diff -ruN baseline/tests/added/branch_targets_inside_patterns.expected candidate/tests/added/branch_targets_inside_patterns.expected
+--- baseline/tests/added/branch_targets_inside_patterns.expected	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/branch_targets_inside_patterns.expected	2026-12-30 02:43:26.099483200 +0800
+@@ -0,0 +1,3 @@
++8
++9
++4
+diff -ruN baseline/tests/added/branch_targets_inside_patterns.tern candidate/tests/added/branch_targets_inside_patterns.tern
+--- baseline/tests/added/branch_targets_inside_patterns.tern	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/branch_targets_inside_patterns.tern	2026-12-30 02:43:26.081104000 +0800
+@@ -0,0 +1,41 @@
++# Jumps into the middle of fusible instruction sequences must stay exact.
++.func main 0 2
++  CONST_INT 7
++  STORE 0
++  CONST_INT 3
++  JMP mid
++  LOAD 0
++mid:
++  CONST_INT 5
++  ADD
++  PRINT
++  CONST_INT 2
++  STORE 1
++  CONST_INT 4
++  CONST_INT 5
++  JMP mid3
++  LOAD 1
++  CONST_INT 1
++mid3:
++  ADD
++  STORE 1
++  LOAD 1
++  PRINT
++  CONST_INT 0
++  STORE 0
++loop:
++  LOAD 0
++  CONST_INT 4
++  LT
++  JZ done
++  LOAD 0
++  CONST_INT 2
++  ADD
++  STORE 0
++  JMP loop
++done:
++  LOAD 0
++  PRINT
++  CONST_NIL
++  RET
++.end
+diff -ruN baseline/tests/added/calls_branches_globals.expected candidate/tests/added/calls_branches_globals.expected
+--- baseline/tests/added/calls_branches_globals.expected	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/calls_branches_globals.expected	2026-12-30 02:43:26.063688500 +0800
+@@ -0,0 +1,9 @@
++35
++720
++true
++true
++false
++true
++42
++6
++8
+diff -ruN baseline/tests/added/calls_branches_globals.tern candidate/tests/added/calls_branches_globals.tern
+--- baseline/tests/added/calls_branches_globals.tern	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/calls_branches_globals.tern	2026-12-30 02:43:38.712285200 +0800
+@@ -0,0 +1,105 @@
++# Multi-argument calls, recursion, globals, and branches.
++.func add3 3 3
++  LOAD 0
++  LOAD 1
++  ADD
++  LOAD 2
++  ADD
++  RET
++.end
++
++.func fact 1 1
++  LOAD 0
++  CONST_INT 2
++  LT
++  JZ rec
++  CONST_INT 1
++  RET
++rec:
++  LOAD 0
++  LOAD 0
++  CONST_INT 1
++  SUB
++  CALL fact 1
++  MUL
++  RET
++.end
++
++.func even 1 1
++  LOAD 0
++  CONST_INT 0
++  EQ
++  JZ odd
++  CONST_TRUE
++  RET
++odd:
++  LOAD 0
++  CONST_INT 1
++  SUB
++  CALL even 1
++  NOT
++  RET
++.end
++
++.func main 0 1
++  CONST_INT 10
++  CONST_INT 20
++  CONST_INT 5
++  CALL add3 3
++  PRINT
++  CONST_INT 6
++  CALL fact 1
++  PRINT
++  CONST_INT 0
++  CALL even 1
++  PRINT
++  CONST_INT 6
++  CALL even 1
++  PRINT
++  CONST_INT 5
++  CALL even 1
++  PRINT
++  CONST_INT 3
++  CONST_INT 7
++  LT
++  PRINT
++  CONST_FALSE
++  JZ zero
++  CONST_INT 999
++  PRINT
++zero:
++  CONST_INT 42
++  PRINT
++  CONST_INT 0
++  SET_GLOBAL total
++  CONST_INT 1
++  STORE 0
++gloop:
++  LOAD 0
++  CONST_INT 4
++  LT
++  JZ gdone
++  GET_GLOBAL total
++  LOAD 0
++  ADD
++  SET_GLOBAL total
++  LOAD 0
++  CONST_INT 1
++  ADD
++  STORE 0
++  JMP gloop
++gdone:
++  GET_GLOBAL total
++  PRINT
++  CONST_INT 7
++  STORE 0
++  CONST_INT 3
++  JMP mid
++  LOAD 0
++mid:
++  CONST_INT 5
++  ADD
++  PRINT
++  CONST_NIL
++  RET
++.end
+diff -ruN baseline/tests/added/strings_arrays_gc.expected candidate/tests/added/strings_arrays_gc.expected
+--- baseline/tests/added/strings_arrays_gc.expected	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/strings_arrays_gc.expected	2026-12-30 02:43:26.026555700 +0800
+@@ -0,0 +1,7 @@
++hi
++2
++abc
++b
++3
++xyyyyy
++6
+diff -ruN baseline/tests/added/strings_arrays_gc.tern candidate/tests/added/strings_arrays_gc.tern
+--- baseline/tests/added/strings_arrays_gc.tern	1970-01-01 08:00:00.000000000 +0800
++++ candidate/tests/added/strings_arrays_gc.tern	2026-12-30 02:43:26.009126800 +0800
+@@ -0,0 +1,75 @@
++# Strings, arrays, and allocation-heavy loops exercised in GC-stress mode.
++.func main 0 5
++  NEW_ARRAY
++  STORE 0
++  CONST_INT 0
++  STORE 1
++build:
++  LOAD 1
++  CONST_INT 6
++  LT
++  JZ built
++  LOAD 0
++  LOAD 1
++  APPEND
++  POP
++  LOAD 1
++  CONST_INT 1
++  ADD
++  STORE 1
++  JMP build
++built:
++  LOAD 0
++  CONST_INT 2
++  CONST_STRING "hi"
++  SET_INDEX
++  POP
++  LOAD 0
++  CONST_INT 2
++  GET_INDEX
++  PRINT
++  LOAD 0
++  CONST_INT 2
++  GET_INDEX
++  LEN
++  PRINT
++  CONST_STRING "a"
++  CONST_STRING "bc"
++  ADD
++  STORE 2
++  LOAD 2
++  PRINT
++  LOAD 2
++  CONST_INT 1
++  GET_INDEX
++  PRINT
++  LOAD 2
++  LEN
++  PRINT
++  CONST_STRING "x"
++  STORE 3
++  CONST_INT 0
++  STORE 4
++sloop:
++  LOAD 4
++  CONST_INT 5
++  LT
++  JZ sdone
++  LOAD 3
++  CONST_STRING "y"
++  ADD
++  STORE 3
++  LOAD 4
++  CONST_INT 1
++  ADD
++  STORE 4
++  JMP sloop
++sdone:
++  LOAD 3
++  PRINT
++  LOAD 3
++  LEN
++  PRINT
++  CONST_NIL
++  RET
++.end

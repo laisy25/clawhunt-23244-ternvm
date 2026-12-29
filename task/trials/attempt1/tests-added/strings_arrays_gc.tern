@@ -1,0 +1,75 @@
+# Strings, arrays, and allocation-heavy loops exercised in GC-stress mode.
+.func main 0 5
+  NEW_ARRAY
+  STORE 0
+  CONST_INT 0
+  STORE 1
+build:
+  LOAD 1
+  CONST_INT 6
+  LT
+  JZ built
+  LOAD 0
+  LOAD 1
+  APPEND
+  POP
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP build
+built:
+  LOAD 0
+  CONST_INT 2
+  CONST_STRING "hi"
+  SET_INDEX
+  POP
+  LOAD 0
+  CONST_INT 2
+  GET_INDEX
+  PRINT
+  LOAD 0
+  CONST_INT 2
+  GET_INDEX
+  LEN
+  PRINT
+  CONST_STRING "a"
+  CONST_STRING "bc"
+  ADD
+  STORE 2
+  LOAD 2
+  PRINT
+  LOAD 2
+  CONST_INT 1
+  GET_INDEX
+  PRINT
+  LOAD 2
+  LEN
+  PRINT
+  CONST_STRING "x"
+  STORE 3
+  CONST_INT 0
+  STORE 4
+sloop:
+  LOAD 4
+  CONST_INT 5
+  LT
+  JZ sdone
+  LOAD 3
+  CONST_STRING "y"
+  ADD
+  STORE 3
+  LOAD 4
+  CONST_INT 1
+  ADD
+  STORE 4
+  JMP sloop
+sdone:
+  LOAD 3
+  PRINT
+  LOAD 3
+  LEN
+  PRINT
+  CONST_NIL
+  RET
+.end

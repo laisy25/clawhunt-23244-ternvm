@@ -1,0 +1,32 @@
+# Floating-point loop: sum of x*x + 1.25 for x = i/2.
+.func main 0 2
+  CONST_FLOAT 0.0
+  STORE 0
+  CONST_INT 0
+  STORE 1
+loop:
+  LOAD 1
+  CONST_INT 400000
+  LT
+  JZ done
+  LOAD 1
+  CONST_FLOAT 0.5
+  MUL
+  DUP
+  MUL
+  CONST_FLOAT 1.25
+  ADD
+  LOAD 0
+  ADD
+  STORE 0
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  CONST_NIL
+  RET
+.end

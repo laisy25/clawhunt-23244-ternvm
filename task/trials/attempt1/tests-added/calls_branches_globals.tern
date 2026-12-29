@@ -1,0 +1,105 @@
+# Multi-argument calls, recursion, globals, and branches.
+.func add3 3 3
+  LOAD 0
+  LOAD 1
+  ADD
+  LOAD 2
+  ADD
+  RET
+.end
+
+.func fact 1 1
+  LOAD 0
+  CONST_INT 2
+  LT
+  JZ rec
+  CONST_INT 1
+  RET
+rec:
+  LOAD 0
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CALL fact 1
+  MUL
+  RET
+.end
+
+.func even 1 1
+  LOAD 0
+  CONST_INT 0
+  EQ
+  JZ odd
+  CONST_TRUE
+  RET
+odd:
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CALL even 1
+  NOT
+  RET
+.end
+
+.func main 0 1
+  CONST_INT 10
+  CONST_INT 20
+  CONST_INT 5
+  CALL add3 3
+  PRINT
+  CONST_INT 6
+  CALL fact 1
+  PRINT
+  CONST_INT 0
+  CALL even 1
+  PRINT
+  CONST_INT 6
+  CALL even 1
+  PRINT
+  CONST_INT 5
+  CALL even 1
+  PRINT
+  CONST_INT 3
+  CONST_INT 7
+  LT
+  PRINT
+  CONST_FALSE
+  JZ zero
+  CONST_INT 999
+  PRINT
+zero:
+  CONST_INT 42
+  PRINT
+  CONST_INT 0
+  SET_GLOBAL total
+  CONST_INT 1
+  STORE 0
+gloop:
+  LOAD 0
+  CONST_INT 4
+  LT
+  JZ gdone
+  GET_GLOBAL total
+  LOAD 0
+  ADD
+  SET_GLOBAL total
+  LOAD 0
+  CONST_INT 1
+  ADD
+  STORE 0
+  JMP gloop
+gdone:
+  GET_GLOBAL total
+  PRINT
+  CONST_INT 7
+  STORE 0
+  CONST_INT 3
+  JMP mid
+  LOAD 0
+mid:
+  CONST_INT 5
+  ADD
+  PRINT
+  CONST_NIL
+  RET
+.end

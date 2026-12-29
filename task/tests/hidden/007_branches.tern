@@ -1,0 +1,50 @@
+.func main 0 2
+  CONST_NIL
+  JZ a
+  CONST_INT 99
+  PRINT
+a:
+  CONST_FALSE
+  JZ b
+  CONST_INT 99
+  PRINT
+b:
+  CONST_INT 0
+  JZ c
+  CONST_INT 11
+  PRINT
+c:
+  CONST_STRING ""
+  JZ d
+  CONST_INT 22
+  PRINT
+d:
+  CONST_TRUE
+  JNZ e
+  CONST_INT 99
+  PRINT
+e:
+  CONST_INT 0
+  STORE 0
+  CONST_INT 1
+  STORE 1
+loop:
+  LOAD 0
+  CONST_INT 10
+  LT
+  JZ done
+  LOAD 0
+  LOAD 1
+  ADD
+  STORE 0
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  CONST_NIL
+  RET
+.end

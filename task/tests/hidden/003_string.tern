@@ -1,0 +1,41 @@
+.func main 0 1
+  CONST_STRING "ab"
+  CONST_STRING "cd"
+  ADD
+  PRINT
+  CONST_STRING "abcd"
+  LEN
+  PRINT
+  CONST_STRING "abcd"
+  CONST_INT 1
+  GET_INDEX
+  PRINT
+  CONST_STRING "abcd"
+  CONST_INT 0
+  GET_INDEX
+  PRINT
+  CONST_STRING "abcd"
+  CONST_INT 3
+  GET_INDEX
+  PRINT
+  CONST_STRING ""
+  LEN
+  PRINT
+  CONST_STRING "abc"
+  CONST_STRING "abc"
+  EQ
+  PRINT
+  CONST_STRING "abc"
+  CONST_STRING "ab"
+  ADD
+  CONST_STRING "c"
+  EQ
+  PRINT
+  CONST_STRING "a\nb\t\x41\\\""
+  PRINT
+  CONST_STRING "a\nb\t\x41\\\""
+  LEN
+  PRINT
+  CONST_NIL
+  RET
+.end

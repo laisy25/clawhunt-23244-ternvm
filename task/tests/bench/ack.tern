@@ -1,0 +1,42 @@
+# Ackermann function.
+.func ack 2 2
+  LOAD 0
+  CONST_INT 0
+  EQ
+  JZ a1
+  LOAD 1
+  CONST_INT 1
+  ADD
+  RET
+a1:
+  LOAD 1
+  CONST_INT 0
+  EQ
+  JZ a2
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CONST_INT 1
+  CALL ack 2
+  RET
+a2:
+  LOAD 0
+  CONST_INT 1
+  SUB
+  LOAD 0
+  LOAD 1
+  CONST_INT 1
+  SUB
+  CALL ack 2
+  CALL ack 2
+  RET
+.end
+
+.func main 0 0
+  CONST_INT 3
+  CONST_INT 8
+  CALL ack 2
+  PRINT
+  CONST_NIL
+  RET
+.end

@@ -1,0 +1,8 @@
+.func main 0 2
+  LOAD 0
+  CONST_INT 1
+  ADD
+  STORE 1
+  CONST_NIL
+  RET
+.end

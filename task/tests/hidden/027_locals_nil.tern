@@ -1,0 +1,20 @@
+.func use_locals 2 4
+  LOAD 0
+  PRINT
+  LOAD 1
+  PRINT
+  LOAD 2
+  PRINT
+  LOAD 3
+  PRINT
+  CONST_NIL
+  RET
+.end
+
+.func main 0 0
+  CONST_INT 5
+  CONST_INT 6
+  CALL use_locals 2
+  CONST_NIL
+  RET
+.end

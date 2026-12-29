@@ -1,0 +1,28 @@
+# Integer loop: sum of squares.
+.func main 0 2
+  CONST_INT 0
+  STORE 0
+  CONST_INT 0
+  STORE 1
+loop:
+  LOAD 1
+  CONST_INT 1000000
+  LT
+  JZ done
+  LOAD 0
+  LOAD 1
+  LOAD 1
+  MUL
+  ADD
+  STORE 0
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  CONST_NIL
+  RET
+.end

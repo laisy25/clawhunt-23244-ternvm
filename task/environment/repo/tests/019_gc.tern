@@ -1,0 +1,32 @@
+.func main 0 2
+  CONST_INT 0
+  STORE 0
+  CONST_INT 0
+  STORE 1
+loop:
+  LOAD 1
+  CONST_INT 3000
+  LT
+  JZ done
+  NEW_ARRAY
+  CONST_STRING "abc"
+  APPEND
+  POP
+  CONST_STRING "x"
+  CONST_STRING "y"
+  ADD
+  LEN
+  LOAD 0
+  ADD
+  STORE 0
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  CONST_NIL
+  RET
+.end

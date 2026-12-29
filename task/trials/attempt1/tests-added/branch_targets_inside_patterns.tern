@@ -1,0 +1,41 @@
+# Jumps into the middle of fusible instruction sequences must stay exact.
+.func main 0 2
+  CONST_INT 7
+  STORE 0
+  CONST_INT 3
+  JMP mid
+  LOAD 0
+mid:
+  CONST_INT 5
+  ADD
+  PRINT
+  CONST_INT 2
+  STORE 1
+  CONST_INT 4
+  CONST_INT 5
+  JMP mid3
+  LOAD 1
+  CONST_INT 1
+mid3:
+  ADD
+  STORE 1
+  LOAD 1
+  PRINT
+  CONST_INT 0
+  STORE 0
+loop:
+  LOAD 0
+  CONST_INT 4
+  LT
+  JZ done
+  LOAD 0
+  CONST_INT 2
+  ADD
+  STORE 0
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  CONST_NIL
+  RET
+.end

@@ -1,0 +1,9 @@
+.func fall 0 0
+  NOP
+.end
+
+.func main 0 0
+  CALL fall 0
+  CONST_NIL
+  RET
+.end

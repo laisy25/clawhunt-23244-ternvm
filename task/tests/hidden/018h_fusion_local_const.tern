@@ -1,0 +1,16 @@
+.func main 0 2
+  CONST_INT 3
+  STORE 0
+  LOAD 0
+  CONST_FLOAT 2.0
+  MUL
+  PRINT
+  CONST_STRING "a"
+  STORE 1
+  LOAD 1
+  CONST_FLOAT 2.0
+  MUL
+  PRINT
+  CONST_NIL
+  RET
+.end

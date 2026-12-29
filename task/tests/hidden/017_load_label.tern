@@ -1,0 +1,5 @@
+.func main 0 0
+  JMP nowhere
+  CONST_NIL
+  RET
+.end

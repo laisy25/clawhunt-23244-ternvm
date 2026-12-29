@@ -1,0 +1,12 @@
+.func main 0 3
+  CONST_STRING "a"
+  STORE 0
+  CONST_INT 2
+  STORE 1
+  LOAD 0
+  LOAD 1
+  MUL
+  STORE 2
+  CONST_NIL
+  RET
+.end

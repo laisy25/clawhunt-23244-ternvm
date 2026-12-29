@@ -1,0 +1,69 @@
+# Arithmetic and comparison edge cases, plus fused loop patterns.
+.func main 0 4
+  CONST_INT 9223372036854775807
+  CONST_INT 2
+  ADD
+  PRINT
+  CONST_INT -7
+  CONST_INT 3
+  DIV
+  PRINT
+  CONST_INT -7
+  CONST_INT 3
+  MOD
+  PRINT
+  CONST_FLOAT 1.5
+  CONST_INT 2
+  MUL
+  PRINT
+  CONST_INT 1
+  CONST_FLOAT 2.0
+  LT
+  PRINT
+  CONST_INT 1
+  CONST_FLOAT 1.0
+  EQ
+  PRINT
+  CONST_INT 0
+  STORE 0
+  CONST_INT 1
+  STORE 1
+loop:
+  LOAD 1
+  CONST_INT 10
+  LT
+  JZ done
+  LOAD 0
+  LOAD 1
+  ADD
+  STORE 0
+  LOAD 1
+  CONST_INT 3
+  ADD
+  STORE 1
+  JMP loop
+done:
+  LOAD 0
+  PRINT
+  LOAD 1
+  PRINT
+  LOAD 2
+  PRINT
+  CONST_INT 5
+  STORE 2
+  LOAD 2
+  CONST_INT 4
+  GT
+  PRINT
+  CONST_FALSE
+  JZ zero
+  CONST_INT 99
+  PRINT
+zero:
+  LOAD 2
+  CONST_INT 5
+  NE
+  PRINT
+  CONST_NIL
+  RET
+.end

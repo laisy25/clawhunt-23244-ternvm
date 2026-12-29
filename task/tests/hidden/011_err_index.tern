@@ -1,0 +1,10 @@
+.func main 0 1
+  NEW_ARRAY
+  STORE 0
+  LOAD 0
+  CONST_INT 0
+  GET_INDEX
+  PRINT
+  CONST_NIL
+  RET
+.end

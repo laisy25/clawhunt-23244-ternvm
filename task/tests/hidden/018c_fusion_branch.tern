@@ -1,0 +1,12 @@
+﻿.func main 0 1
+  LOAD 0
+  CONST_INT 2
+  LT
+  JZ done
+  CONST_INT 1
+  PRINT
+done:
+  CONST_NIL
+  RET
+.end
+

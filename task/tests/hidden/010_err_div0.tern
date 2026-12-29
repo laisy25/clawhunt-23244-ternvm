@@ -1,0 +1,8 @@
+.func main 0 0
+  CONST_INT 1
+  CONST_INT 0
+  DIV
+  PRINT
+  CONST_NIL
+  RET
+.end

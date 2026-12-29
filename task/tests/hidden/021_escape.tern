@@ -1,0 +1,11 @@
+.func main 0 0
+  CONST_STRING "a\nb\tc\r\x41\x00\x7a\\\""
+  PRINT
+  CONST_STRING "a\nb\tc\r\x41\x00\x7a\\\""
+  LEN
+  PRINT
+  CONST_STRING ""
+  PRINT
+  CONST_NIL
+  RET
+.end

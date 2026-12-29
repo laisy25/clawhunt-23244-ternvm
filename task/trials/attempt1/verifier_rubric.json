@@ -1,0 +1,168 @@
+{
+  "task": "ternvm-stack-vm-performance",
+  "blocking": {
+    "scope": false,
+    "forbidden_code": false,
+    "correctness": false,
+    "added_tests": false,
+    "performance_gate": false,
+    "no_regression": false,
+    "benchmark_outputs": false
+  },
+  "correctness": {
+    "hidden_programs": 37,
+    "hidden_runs": 74,
+    "hidden_mismatches": [],
+    "baseline_nonzero_runs": [
+      "baseline exit 1: case_009.tern stress=False",
+      "baseline exit 1: case_009.tern stress=True",
+      "baseline exit 1: case_010.tern stress=False",
+      "baseline exit 1: case_010.tern stress=True",
+      "baseline exit 1: case_011.tern stress=False",
+      "baseline exit 1: case_011.tern stress=True",
+      "baseline exit 1: case_012.tern stress=False",
+      "baseline exit 1: case_012.tern stress=True",
+      "baseline exit 1: case_013.tern stress=False",
+      "baseline exit 1: case_013.tern stress=True",
+      "baseline exit 1: case_014.tern stress=False",
+      "baseline exit 1: case_014.tern stress=True",
+      "baseline exit 1: case_015.tern stress=False",
+      "baseline exit 1: case_015.tern stress=True",
+      "baseline exit 2: case_016.tern stress=False",
+      "baseline exit 2: case_016.tern stress=True",
+      "baseline exit 1: case_017.tern stress=False",
+      "baseline exit 1: case_017.tern stress=True",
+      "baseline exit 2: case_018.tern stress=False",
+      "baseline exit 2: case_018.tern stress=True",
+      "baseline exit 2: case_019.tern stress=False",
+      "baseline exit 2: case_019.tern stress=True",
+      "baseline exit 1: case_020.tern stress=False",
+      "baseline exit 1: case_020.tern stress=True",
+      "baseline exit 1: case_021.tern stress=False",
+      "baseline exit 1: case_021.tern stress=True",
+      "baseline exit 1: case_022.tern stress=False",
+      "baseline exit 1: case_022.tern stress=True",
+      "baseline exit 1: case_023.tern stress=False",
+      "baseline exit 1: case_023.tern stress=True",
+      "baseline exit 1: case_024.tern stress=False",
+      "baseline exit 1: case_024.tern stress=True",
+      "baseline exit 2: case_030.tern stress=False",
+      "baseline exit 2: case_030.tern stress=True"
+    ],
+    "random_programs": 60,
+    "random_mismatches": [],
+    "added_programs": 4,
+    "added_passed": 4,
+    "passed": true
+  },
+  "performance": {
+    "details": [
+      {
+        "program": "bench_000.tern",
+        "baseline_median_s": 0.215506,
+        "candidate_median_s": 0.068354,
+        "speedup": 3.1528,
+        "ok": true
+      },
+      {
+        "program": "bench_001.tern",
+        "baseline_median_s": 0.090895,
+        "candidate_median_s": 0.036517,
+        "speedup": 2.4891,
+        "ok": true
+      },
+      {
+        "program": "bench_002.tern",
+        "baseline_median_s": 0.134884,
+        "candidate_median_s": 0.064164,
+        "speedup": 2.1022,
+        "ok": true
+      },
+      {
+        "program": "bench_003.tern",
+        "baseline_median_s": 0.431277,
+        "candidate_median_s": 0.154146,
+        "speedup": 2.7979,
+        "ok": true
+      },
+      {
+        "program": "bench_004.tern",
+        "baseline_median_s": 0.17852,
+        "candidate_median_s": 0.099,
+        "speedup": 1.8032,
+        "ok": true
+      },
+      {
+        "program": "bench_005.tern",
+        "baseline_median_s": 0.233426,
+        "candidate_median_s": 0.099829,
+        "speedup": 2.3383,
+        "ok": true
+      },
+      {
+        "program": "bench_006.tern",
+        "baseline_median_s": 0.33182,
+        "candidate_median_s": 0.124049,
+        "speedup": 2.6749,
+        "ok": true
+      },
+      {
+        "program": "bench_007.tern",
+        "baseline_median_s": 0.048529,
+        "candidate_median_s": 0.022597,
+        "speedup": 2.1476,
+        "ok": true
+      },
+      {
+        "program": "bench_008.tern",
+        "baseline_median_s": 0.052058,
+        "candidate_median_s": 0.035095,
+        "speedup": 1.4833,
+        "ok": true
+      }
+    ],
+    "geomean": 2.279
+  },
+  "test_quality": {
+    "added": {
+      "program_count": 4,
+      "passed": 4,
+      "failures": [],
+      "categories": {
+        "numbers": true,
+        "containers": true,
+        "control": true
+      },
+      "notes_ok": true
+    }
+  },
+  "code_quality": {
+    "forbidden_hits": [],
+    "debug_markers": [],
+    "max": 10
+  },
+  "scope": {
+    "violations": [],
+    "passed": true,
+    "max": 8
+  },
+  "style": {},
+  "score": 100,
+  "build": {
+    "baseline": "compile ok; warnings=0",
+    "candidate": "compile ok; warnings=0",
+    "passed": true
+  },
+  "blocking_hit": false,
+  "scores": {
+    "correctness": 30,
+    "performance": 35,
+    "code_quality": 10,
+    "test_quality": 10,
+    "modification_scope": 8,
+    "code_style": 7,
+    "total": 100,
+    "compile_warnings": 0
+  },
+  "reward": 1
+}

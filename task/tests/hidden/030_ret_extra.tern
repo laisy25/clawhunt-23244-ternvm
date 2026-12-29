@@ -1,0 +1,12 @@
+.func extra 0 0
+  CONST_INT 1
+  CONST_INT 2
+  RET
+.end
+
+.func main 0 0
+  CALL extra 0
+  PRINT
+  CONST_NIL
+  RET
+.end

@@ -1,0 +1,40 @@
+.func even 1 1
+  LOAD 0
+  CONST_INT 0
+  EQ
+  JZ odd_step
+  CONST_TRUE
+  RET
+odd_step:
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CALL odd 1
+  RET
+.end
+
+.func odd 1 1
+  LOAD 0
+  CONST_INT 0
+  EQ
+  JZ even_step
+  CONST_FALSE
+  RET
+even_step:
+  LOAD 0
+  CONST_INT 1
+  SUB
+  CALL even 1
+  RET
+.end
+
+.func main 0 0
+  CONST_INT 100
+  CALL even 1
+  PRINT
+  CONST_INT 101
+  CALL even 1
+  PRINT
+  CONST_NIL
+  RET
+.end

@@ -1,0 +1,47 @@
+# Array build and read loop.
+.func main 0 3
+  NEW_ARRAY
+  STORE 0
+  CONST_INT 0
+  STORE 1
+build:
+  LOAD 1
+  CONST_INT 600000
+  LT
+  JZ sum_start
+  LOAD 0
+  LOAD 1
+  APPEND
+  POP
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP build
+sum_start:
+  CONST_INT 0
+  STORE 2
+  CONST_INT 0
+  STORE 1
+sum_loop:
+  LOAD 1
+  CONST_INT 600000
+  LT
+  JZ done
+  LOAD 2
+  LOAD 0
+  LOAD 1
+  GET_INDEX
+  ADD
+  STORE 2
+  LOAD 1
+  CONST_INT 1
+  ADD
+  STORE 1
+  JMP sum_loop
+done:
+  LOAD 2
+  PRINT
+  CONST_NIL
+  RET
+.end

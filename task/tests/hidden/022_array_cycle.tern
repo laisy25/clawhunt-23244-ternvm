@@ -1,0 +1,22 @@
+.func main 0 1
+  NEW_ARRAY
+  STORE 0
+  LOAD 0
+  CONST_INT 7
+  APPEND
+  POP
+  LOAD 0
+  LOAD 0
+  APPEND
+  POP
+  LOAD 0
+  LEN
+  PRINT
+  LOAD 0
+  CONST_INT 1
+  GET_INDEX
+  LEN
+  PRINT
+  CONST_NIL
+  RET
+.end
